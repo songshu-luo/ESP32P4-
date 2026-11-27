@@ -5,11 +5,12 @@
  * 这层只做一件事：把 device_id 映射成一个固定的槽位号，让指标快照
  * （device_metrics）和在线状态（device_status）能用同一个下标配对。
  *
- * 槽位在「第一次收到该设备的任意一条消息」时分配，之后不变：
+ * 槽位在 device_registry_init() 时按 main/device_display.h 清单预填，之后不变：
  *   - 总览页的卡片不会因为数据到达顺序变化而跳动；
  *   - 监控页翻页用的是同一个下标，指标和状态永远指向同一台设备。
  *
- * 容量只有 4：协议里预定的设备是 taishan-3m / windows-main / cloud-main，
+ * 容量见 device_capacity.h 的 TERMINAL_MAX_DEVICES（当前 4）；协议预定设备是
+ * taishan-3m / windows-main / cloud-main，
  * 留一个余量。槽位表是纯静态内存（约 4 × 64 B），不涉及堆分配。
  */
 
@@ -20,7 +21,9 @@
 
 #include "esp_err.h"
 
-#define DEVICE_REGISTRY_MAX_DEVICES (4)
+#include "device_capacity.h"
+
+#define DEVICE_REGISTRY_MAX_DEVICES (TERMINAL_MAX_DEVICES)
 #define DEVICE_REGISTRY_ID_LEN      (32)   /*!< 协议：device_id ≤ 32 字节 */
 #define DEVICE_REGISTRY_NAME_LEN    (24)
 

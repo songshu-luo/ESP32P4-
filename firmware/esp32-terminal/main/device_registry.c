@@ -25,6 +25,10 @@
 
 #include "device_display.h"
 
+/* 清单条数必须装得进槽位表：超出时编译期直接报错，不再只是运行时警告 */
+_Static_assert(DEVICE_DISPLAY_COUNT <= DEVICE_REGISTRY_MAX_DEVICES,
+               "device_display.h 条数超过 TERMINAL_MAX_DEVICES");
+
 static const char *TAG = "dev_reg";
 
 static SemaphoreHandle_t s_lock;

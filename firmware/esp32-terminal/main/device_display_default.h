@@ -10,8 +10,10 @@
  */
 #pragma once
 
+#include "device_capacity.h"
+
 #define DEVICE_DISPLAY_ALLOW_UNKNOWN (0)
-#define DEVICE_DISPLAY_MAX           (4)
+#define DEVICE_DISPLAY_MAX           (TERMINAL_MAX_DEVICES)
 
 typedef struct {
     const char *id;

@@ -16,9 +16,12 @@
 
 #include "lvgl.h"
 
-/* 与 DEVICE_REGISTRY_MAX_DEVICES 保持一致；UI 层不 include registry 头，
- * 只用同一个数字，改了那边记得同步这里（有编译期一致性靠不了编译器，靠约定）。 */
-#define UI_DEVICE_SLOTS (4)
+/* 槽位上限的唯一来源是 device_capacity.h 的 TERMINAL_MAX_DEVICES；
+ * UI 层不 include registry 头，只用同一个数字。
+ * 一致性由 app_ui.c 里的 _Static_assert 在编译期强制检查。 */
+#include "device_capacity.h"
+
+#define UI_DEVICE_SLOTS (TERMINAL_MAX_DEVICES)
 
 typedef struct {
     /* ---------- 顶部常驻状态栏 ---------- */

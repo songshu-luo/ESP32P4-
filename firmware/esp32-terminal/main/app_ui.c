@@ -37,6 +37,10 @@
 
 #include "fonts/cjk_fonts.h"
 
+/* UI 槽位数组按 UI_DEVICE_SLOTS 排布，必须与 registry 上限一致 */
+_Static_assert(UI_DEVICE_SLOTS == DEVICE_REGISTRY_MAX_DEVICES,
+               "UI_DEVICE_SLOTS 必须等于 DEVICE_REGISTRY_MAX_DEVICES");
+
 #define APP_VERSION     "0.5.5-s2e"
 
 /* 在线状态轮询周期（ms）：status 5 s 一条、有效期 15 s，500 ms 足够 */
