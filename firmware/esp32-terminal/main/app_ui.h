@@ -31,6 +31,9 @@ void app_ui_background_refresh(void);
  * 只做「视觉覆盖」，不暂停、不删除任何 lv_timer：status_poll_cb 的帧计数
  * 是 OTA 自检四条判据之一，定时器必须照常跑。遮罩本身懒创建，首次 begin
  * 时建好，之后复用。三个函数内部自行加/解 LVGL 锁，调用方无需持锁。
+ *
+ * begin 会关闭背光（OTA 写 flash 期间 cache 关闭，PSRAM 帧缓冲断供，面板
+ * 必然异色闪烁，熄屏规避），end 会按设置恢复亮度。
  */
 void app_ui_ota_overlay_begin(void);
 void app_ui_ota_overlay_progress(int percent);

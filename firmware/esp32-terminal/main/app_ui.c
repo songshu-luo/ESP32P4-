@@ -355,6 +355,10 @@ void app_ui_ota_overlay_begin(void)
     lv_obj_move_foreground(s_ota_overlay);
 
     bsp_display_unlock();
+
+    /* OTA 期间熄屏：写 flash 会关 cache，PSRAM 帧缓冲取不到数据，面板必然异色闪烁，
+     * 物理上无法避免，熄屏是唯一体面的处理；亮度值不写回 NVS，重启后自然恢复。 */
+    bsp_display_brightness_set(0);
 }
 
 void app_ui_ota_overlay_progress(int percent)
@@ -413,6 +417,8 @@ void app_ui_ota_overlay_end(void)
     s_ota_last_ms  = 0;
 
     bsp_display_unlock();
+
+    bsp_display_brightness_set(app_settings_get_brightness());
 }
 
 /* ---------------------------------------------------------------- 顶部状态栏 */
