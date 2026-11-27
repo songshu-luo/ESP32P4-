@@ -223,6 +223,21 @@ void device_status_get(int slot, device_status_t *out)
         }
     }
 
+    /* 健康度：只用上面已经算好的现有字段做映射，不反过来影响它们。
+     * reach 本期不探测，恒为 REACH_UNKNOWN。 */
+    if (!out->ever_received) {
+        out->health.fresh = FRESH_UNKNOWN;
+    } else if (out->state == DEVICE_STATUS_OFFLINE) {
+        out->health.fresh = FRESH_LOST;
+    } else if (out->expired) {
+        out->health.fresh = FRESH_STALE;
+    } else if (out->state == DEVICE_STATUS_ONLINE) {
+        out->health.fresh = FRESH_OK;
+    } else {
+        out->health.fresh = FRESH_UNKNOWN;
+    }
+    out->health.reach = REACH_UNKNOWN;
+
     xSemaphoreGive(s_lock);
 }
 

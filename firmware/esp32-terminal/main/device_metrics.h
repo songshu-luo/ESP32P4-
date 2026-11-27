@@ -114,6 +114,15 @@ typedef struct {
     double tx_bytes_per_sec;
 } device_metrics_netif_t;
 
+/** 一次主动探测的结果（预留）：ping 往返 / TCP 状态 / HTTP 状态码 / 探测时刻。
+ * 本期恒为 0，不代表「探测成功」，只代表「未探测」。 */
+typedef struct {
+    uint16_t ping_rtt_ms;
+    uint8_t  tcp_state;
+    uint16_t http_code;
+    uint32_t last_probe_ms;
+} probe_result_t;
+
 /** 一个 systemd 服务：state 是 ActiveState 原文，例如 active / failed */
 typedef struct {
     char name[DEVICE_METRICS_NAME_LEN];
@@ -234,6 +243,9 @@ typedef struct {
     uint32_t valid_for_seconds;
     uint32_t age_ms;
     bool     expired;
+
+    /* 主动探测预留：本期恒为 0（0 = 未探测），解析层不赋值 */
+    probe_result_t probe;
 } device_metrics_t;
 
 /**

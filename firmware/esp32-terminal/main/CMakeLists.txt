@@ -18,6 +18,7 @@ idf_component_register(SRCS "main.c" "app_ui.c" "ui_page_overview.c" "ui_page_mo
                             "ui_page_settings.c" "app_settings.c" "log_ring.c"
                             "ui_page_placeholder.c" "ui_screensaver.c" "wall_sd.c" "background.c"
                             "eth_link.c" "mqtt_link.c" "device_registry.c" "device_metrics.c" "device_status.c"
+                            "device_ingest.c"
                             "ota_update.c" "ota_web.c"
                             "fonts/lv_font_cjk_16.c" "fonts/lv_font_cjk_20.c" "fonts/lv_font_cjk_28.c"
                        INCLUDE_DIRS "." "fonts"

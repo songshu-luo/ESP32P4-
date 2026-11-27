@@ -27,6 +27,27 @@ typedef enum {
     DEVICE_STATUS_OFFLINE,
 } device_status_state_t;
 
+/* 数据新鲜度：本期只由 device_status_get() 依据现有字段映射得出，
+ * 不参与 state / expired / age_ms 的任何计算。 */
+typedef enum {
+    FRESH_UNKNOWN = 0,   /*!< 从未收到过数据 */
+    FRESH_OK,            /*!< 在线且未过期 */
+    FRESH_STALE,         /*!< 曾经收到过，但已过期 */
+    FRESH_LOST,          /*!< 收到 LWT / 显式 offline */
+} data_freshness_t;
+
+/* 目标可达性：主动探测 / Relay 预留，本期恒为 REACH_UNKNOWN。 */
+typedef enum {
+    REACH_UNKNOWN = 0,
+    REACH_UP,
+    REACH_DOWN,
+} target_reach_t;
+
+typedef struct {
+    data_freshness_t fresh;
+    target_reach_t   reach;
+} device_health_t;
+
 typedef struct {
     device_status_state_t state;
     bool     ever_received;      /*!< 至少收到过一帧 */
@@ -43,6 +64,9 @@ typedef struct {
     uint32_t valid_for_seconds;
     uint32_t age_ms;
     bool     expired;            /*!< 仅对「曾经 online 但超时」为 true */
+
+    /* 健康度：由 device_status_get() 按上面的字段映射，只读快照的一部分 */
+    device_health_t health;
 } device_status_t;
 
 /**
