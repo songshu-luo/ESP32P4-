@@ -6,8 +6,9 @@
  *   2. 比较 manifest.version 与当前 app 版本
  *   3. 流式下载 bin 到另一个 OTA 槽，同时计算 SHA256
  *   4. 校验大小 / SHA256 / esp_ota_end 镜像，再切启动分区并重启
- *   5. 新固件首启为 PENDING_VERIFY，MQTT 首帧到达后标记 valid；
- *      120 秒没有首帧则回滚到旧槽。
+ *   5. 新固件首启为 PENDING_VERIFY，由本地自检确认后标记 valid；
+ *      自检四条（配置健全 / UI 帧计数增长 / netif 已创建 / HTTP 已启动）
+ *      全部满足才确认，120 秒内不满足则回滚到旧槽。
  */
 
 #include "ota_update.h"
@@ -25,13 +26,21 @@
 #include "esp_app_desc.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_netif.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "mbedtls/sha256.h"
 #include "cJSON.h"
 
+#include "app_settings.h"
+#include "app_ui.h"
+
 static const char *TAG = "ota_update";
+
+/* ota_web.c 提供：HTTP 服务是否已启动（不依赖是否拿到 IP）。
+ * ota_web.h 不在本次改动范围内，这里做局部声明，避免改头文件。 */
+extern bool ota_web_httpd_ready(void);
 
 /* 泰山派常驻 HTTP 服务（只读目录 /home/lckfb/esp32-ota） */
 #define OTA_MANIFEST_URL        "http://192.168.0.156:8080/version.json"
@@ -203,26 +212,95 @@ static void rollback_timer_cb(void *arg)
         return;
     }
 
-    ESP_LOGE(TAG, "新固件 120 秒内没有收到 MQTT 首帧，回滚到旧槽");
+    ESP_LOGE(TAG, "新固件 120 秒内本地自检未通过，回滚到旧槽");
     esp_err_t err = esp_ota_mark_app_invalid_rollback_and_reboot();
     ESP_LOGE(TAG, "rollback failed: %s", esp_err_to_name(err));
     esp_restart();
 }
 
-void ota_update_on_mqtt_data(void)
+/* ------------------------------------------------------------ 本地健康自检 */
+
+/* 自检采样周期：窗口内每 2 秒一次，至少两次采样 */
+#define OTA_SELFCHECK_PERIOD_MS     (2000)
+#define OTA_SELFCHECK_MIN_SAMPLES   (2)
+#define OTA_SELFCHECK_TASK_STACK    (4096)
+#define OTA_SELFCHECK_TASK_PRIO     (5)
+
+/* 配置合理性范围：亮度 10..100；息屏超时 0（常亮）或 30 s..1 h */
+#define OTA_CFG_BRIGHTNESS_MIN      (10)
+#define OTA_CFG_BRIGHTNESS_MAX      (100)
+#define OTA_CFG_DIM_TIMEOUT_MIN_MS  (30000u)
+#define OTA_CFG_DIM_TIMEOUT_MAX_MS  (3600000u)
+
+/* 配置健全结果：init 时用 app_settings 初始化结果算一次并存起来，
+ * 后续自检只读这份快照，不再访问 NVS，也不新增任何写入。 */
+static bool s_config_sane;
+
+static bool settings_snapshot_is_sane(void)
+{
+    const int brightness = app_settings_get_brightness();
+    const uint32_t dim_ms = app_settings_get_dim_timeout();
+
+    if (brightness < OTA_CFG_BRIGHTNESS_MIN || brightness > OTA_CFG_BRIGHTNESS_MAX) {
+        ESP_LOGW(TAG, "自检：亮度 %d 超出 %d..%d", brightness,
+                 OTA_CFG_BRIGHTNESS_MIN, OTA_CFG_BRIGHTNESS_MAX);
+        return false;
+    }
+    if (dim_ms != 0 &&
+        (dim_ms < OTA_CFG_DIM_TIMEOUT_MIN_MS || dim_ms > OTA_CFG_DIM_TIMEOUT_MAX_MS)) {
+        ESP_LOGW(TAG, "自检：息屏超时 %u ms 不合理", (unsigned)dim_ms);
+        return false;
+    }
+    return true;
+}
+
+/** 条件 3：以太网 netif 是否已创建（只看句柄非空，不要求拿到 IP） */
+static bool netif_created(void)
+{
+    return esp_netif_get_handle_from_ifkey("ETH_DEF") != NULL;
+}
+
+/**
+ * 四条全满足才确认 valid：
+ *   1) 配置健全（init 快照）
+ *   2) UI 帧计数有增长（至少两次采样，无符号差值）
+ *   3) netif 已创建
+ *   4) HTTP 服务已启动（ota_web_httpd_ready()）
+ */
+static bool selfcheck_all_pass(bool config_ok, int samples,
+                               uint32_t first_frames, uint32_t last_frames)
+{
+    /* 用无符号差值判断增长，uint32 回绕时结果依然正确 */
+    const uint32_t delta = last_frames - first_frames;
+
+    const bool frames_ok = (samples >= OTA_SELFCHECK_MIN_SAMPLES) && (delta != 0);
+    const bool netif_ok = netif_created();
+    const bool httpd_ok = ota_web_httpd_ready();
+
+    if (!config_ok || !frames_ok || !netif_ok || !httpd_ok) {
+        ESP_LOGI(TAG, "自检未通过：配置=%d 帧增长=%d(采样 %d, 差值 %u) netif=%d httpd=%d",
+                 config_ok, frames_ok, samples, (unsigned)delta, netif_ok, httpd_ok);
+        return false;
+    }
+    return true;
+}
+
+/** 自检通过：停回滚定时器并标记新固件 valid（只在仍 pending 时执行） */
+static bool confirm_valid_if_pending(void)
 {
     bool pending = false;
 
-    if (s_lock != NULL && xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+    if (s_lock != NULL && xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
         pending = s_pending_verify;
         if (pending) {
+            /* 先清 pending：定时器即使同时触发也会直接返回，不会回滚 */
             s_pending_verify = false;
         }
         xSemaphoreGive(s_lock);
     }
 
     if (!pending) {
-        return;
+        return false;
     }
 
     if (s_rollback_timer != NULL) {
@@ -231,12 +309,52 @@ void ota_update_on_mqtt_data(void)
 
     esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "MQTT 首帧到达，新固件已标记 valid");
-        status_set(OTA_STATE_IDLE, "新固件已通过 MQTT 首帧确认");
-    } else {
-        ESP_LOGE(TAG, "标记固件 valid 失败: %s", esp_err_to_name(err));
-        status_set_error("标记新固件有效失败", esp_err_to_name(err));
+        ESP_LOGI(TAG, "本地自检通过，新固件已标记 valid");
+        status_set(OTA_STATE_IDLE, "新固件已通过本地自检确认");
+        return true;
     }
+
+    ESP_LOGE(TAG, "标记固件 valid 失败: %s", esp_err_to_name(err));
+    status_set_error("标记新固件有效失败", esp_err_to_name(err));
+    return false;
+}
+
+static void ota_selfcheck_task(void *arg)
+{
+    (void)arg;
+
+    uint32_t first_frames = app_ui_frame_count();
+    uint32_t last_frames = first_frames;
+    int samples = 1;
+    const int64_t deadline_us = esp_timer_get_time() + OTA_ROLLBACK_TIMEOUT_US;
+
+    while (esp_timer_get_time() < deadline_us) {
+        vTaskDelay(pdMS_TO_TICKS(OTA_SELFCHECK_PERIOD_MS));
+
+        last_frames = app_ui_frame_count();
+        samples++;
+
+        if (selfcheck_all_pass(s_config_sane, samples, first_frames, last_frames)) {
+            /* 确认成功后本任务没有继续存在意义；若 pending 已被回滚定时器
+             * 清掉，说明窗口已到/已回滚，同样退出。 */
+            if (confirm_valid_if_pending()) {
+                ESP_LOGI(TAG, "自检完成：配置/UI帧/netif/httpd 全部满足");
+            }
+            vTaskDelete(NULL);
+            return;
+        }
+    }
+
+    /* 窗口结束仍未全部满足：不在这里回滚，交给 120 s 回滚定时器统一处理，
+     * 保持「超时即回滚」只有一条执行路径。 */
+    ESP_LOGW(TAG, "120 秒自检窗口结束，仍有条件未满足，等待回滚定时器");
+    vTaskDelete(NULL);
+}
+
+/* 保留符号以兼容 main.c 里已有的回调挂接点，但不再用 MQTT 首帧确认固件：
+ * 新固件是否有效完全由本地自检四条判据决定。 */
+void ota_update_on_mqtt_data(void)
+{
 }
 
 /* ------------------------------------------------------------ manifest */
@@ -624,6 +742,13 @@ esp_err_t ota_update_init(void)
                 esp_app_get_description()->version);
     copy_string(s_status.message, sizeof(s_status.message), "OTA 就绪");
 
+    /* 条件 1：用 app_settings 的初始化结果做一次配置健全检查，只取一次
+     * 快照存在 s_config_sane 里。app_settings 本身不读写 NVS，这里也不写。 */
+    s_config_sane = settings_snapshot_is_sane();
+    if (!s_config_sane) {
+        ESP_LOGW(TAG, "配置自检不通过，新固件将被判为不健康");
+    }
+
     const esp_partition_t *running = esp_ota_get_running_partition();
     esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
     if (running != NULL &&
@@ -638,11 +763,19 @@ esp_err_t ota_update_init(void)
         };
         if (esp_timer_create(&timer_args, &s_rollback_timer) == ESP_OK) {
             esp_timer_start_once(s_rollback_timer, OTA_ROLLBACK_TIMEOUT_US);
-            ESP_LOGW(TAG, "新固件处于 PENDING_VERIFY，120 秒内等待 MQTT 首帧");
+            ESP_LOGW(TAG, "新固件处于 PENDING_VERIFY，120 秒内做本地健康自检");
         } else {
             ESP_LOGE(TAG, "创建回滚定时器失败");
         }
-        status_set(OTA_STATE_IDLE, "新固件待确认：等待 MQTT 首帧");
+        status_set(OTA_STATE_IDLE, "新固件待确认：本地自检中");
+
+        /* 自检任务只在 PENDING_VERIFY 时创建；已确认的固件不需要再自检 */
+        BaseType_t sc_ok = xTaskCreate(ota_selfcheck_task, "ota_selfcheck",
+                                       OTA_SELFCHECK_TASK_STACK, NULL,
+                                       OTA_SELFCHECK_TASK_PRIO, NULL);
+        if (sc_ok != pdPASS) {
+            ESP_LOGE(TAG, "创建自检任务失败，120 秒后回滚");
+        }
     } else {
         ESP_LOGI(TAG, "当前运行分区不是 PENDING_VERIFY，无需回滚确认");
     }

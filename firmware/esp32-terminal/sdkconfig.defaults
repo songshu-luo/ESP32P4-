@@ -36,9 +36,16 @@ CONFIG_FREERTOS_HZ=1000
 CONFIG_IDF_EXPERIMENTAL_FEATURES=y
 
 # ---- OTA / 启动回滚 ----
-# 新固件首次启动处于 PENDING_VERIFY；收到 MQTT 首帧后由 ota_update 标记 valid，
-# 120 秒内没有首帧则回滚到旧槽。
+# 新固件首次启动处于 PENDING_VERIFY；由 ota_update 的本地自检（配置健全 /
+# UI 帧计数增长 / netif 已创建 / HTTP 已启动）标记 valid，
+# 120 秒内自检不通过则回滚到旧槽。
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# ---- lwIP socket 上限 ----
+# 默认 10 个 socket 在「HTTP 客户端(OTA 下载) + HTTP 服务端(网页) + MQTT
+# + SNTP/DNS」同时在线时会被占满，表现为偶发 socket 分配失败、网页或 MQTT
+# 连不上。显式提高到 16，给并发连接留出余量（RAM 开销很小）。
+CONFIG_LWIP_MAX_SOCKETS=16
 
 # ---- BSP 选择 ----
 CONFIG_BSP_SELECT_ESP32_P4_FUNCTION_EV_BOARD=y

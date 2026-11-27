@@ -57,6 +57,16 @@ app_ui_ctx_t s_ctx;
  * 初始 0：泰山派通常是最先上报的设备，开机就能看到它的详细数据。 */
 int s_mon_slot = 0;
 
+/* UI 定时器帧计数：每次 status_poll_cb（UI 定时器回调）自增一次。
+ * OTA 自检任务会跨任务读取它，用 uint32 单调计数 + 无符号差值判断，
+ * 这样回绕也不会误判；单个对齐 32 位读写在 P4 上是原子的，不需要锁。 */
+static volatile uint32_t s_frame_count;
+
+uint32_t app_ui_frame_count(void)
+{
+    return s_frame_count;
+}
+
 /* 页面顺序即页签顺序。
  * 控制页已按需求去掉——这块板子现在只负责「看」，不提供任何控制入口。
  * 设置页（S7）从占位页换成真实实现，页序保持 总览 / 监控 / 设置。 */
@@ -411,6 +421,9 @@ static void build_pages(lv_obj_t *scr)
 static void status_poll_cb(lv_timer_t *timer)
 {
     (void)timer;
+
+    /* UI 帧计数：OTA 自检用它判断 UI 定时器在 120 秒窗口内是否还在跑 */
+    s_frame_count++;
 
     mqtt_link_status_t link;
     mqtt_link_get_status(&link);

@@ -1,6 +1,12 @@
 /*
  * ESP32 OTA 网页（S6）
  *
+ * httpd_start() 不需要 IP：只要 lwip 起来、netif 已创建就能监听端口，
+ * DHCP 完成后自然可达。因此这里改成本地健康自检友好的顺序：
+ *   等 netif 创建 → 立即 httpd_start + 注册 URI → 再等 IP（仅用于日志）。
+ * 旧实现要等拿到 IP 才启动，没插网线时 OTA 自检永远看不到 HTTP 服务，
+ * 新固件会被误判为不健康而回滚。
+ *
  * 页面只用原生 HTML/CSS/JS，不依赖外部 CDN；局域网内访问。
  */
 
@@ -15,6 +21,7 @@
 
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_netif.h"
 #include "cJSON.h"
 
 #include "eth_link.h"
@@ -24,6 +31,8 @@ static const char *TAG = "ota_web";
 
 static httpd_handle_t s_server;
 static bool s_started;
+/* 供 OTA 自检读取：HTTP 服务是否已在监听（与是否拿到 IP 无关） */
+static volatile bool s_httpd_ready;
 
 static const char INDEX_HTML[] =
 "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
@@ -154,19 +163,22 @@ static esp_err_t update_handler(httpd_req_t *req)
     return send_result(req, false, "当前正在检查或升级，请稍后");
 }
 
+bool ota_web_httpd_ready(void)
+{
+    return s_httpd_ready;
+}
+
 static void ota_web_task(void *arg)
 {
     (void)arg;
-    char ip[16] = {0};
 
-    for (;;) {
-        eth_link_status_t st;
-        eth_link_get_status(&st);
-        if (st.ip[0] != '\0') {
-            snprintf(ip, sizeof(ip), "%s", st.ip);
+    /* 只等 netif 创建，不等 IP：httpd_start() 只需要 lwip 已起来。
+     * netif 由 eth_link 在后台建，最多等 30 秒兜底，避免任务永久阻塞。 */
+    for (int waited_ms = 0; waited_ms < 30000; waited_ms += 200) {
+        if (esp_netif_get_handle_from_ifkey("ETH_DEF") != NULL) {
             break;
         }
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        vTaskDelay(pdMS_TO_TICKS(200));
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
@@ -177,6 +189,7 @@ static void ota_web_task(void *arg)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "httpd_start failed: %s", esp_err_to_name(err));
         s_started = false;
+        s_httpd_ready = false;
         vTaskDelete(NULL);
         return;
     }
@@ -214,11 +227,28 @@ static void ota_web_task(void *arg)
         httpd_stop(s_server);
         s_server = NULL;
         s_started = false;
+        s_httpd_ready = false;
         vTaskDelete(NULL);
         return;
     }
 
-    ESP_LOGI(TAG, "OTA 页面就绪: http://%s/", ip);
+    /* URI 注册完成、服务已在监听：此时才对外声明 ready（自检条件 4） */
+    s_httpd_ready = true;
+    ESP_LOGI(TAG, "HTTP 服务已启动（无需 IP），页面: http://<设备IP>/");
+
+    /* 「等 IP」只剩原有的状态/日志用途，与 httpd 启动彻底解耦 */
+    char ip[16] = {0};
+    for (;;) {
+        eth_link_status_t st;
+        eth_link_get_status(&st);
+        if (st.ip[0] != '\0') {
+            snprintf(ip, sizeof(ip), "%s", st.ip);
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+
+    ESP_LOGI(TAG, "OTA 页面可访问: http://%s/", ip);
     vTaskDelete(NULL);
 }
 
@@ -228,6 +258,7 @@ esp_err_t ota_web_start_async(void)
         return ESP_OK;
     }
     s_started = true;
+    s_httpd_ready = false;
     BaseType_t ok = xTaskCreate(ota_web_task, "ota_web", 4096, NULL, 4, NULL);
     if (ok != pdPASS) {
         s_started = false;
