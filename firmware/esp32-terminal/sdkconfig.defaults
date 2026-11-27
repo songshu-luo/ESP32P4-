@@ -51,14 +51,11 @@ CONFIG_LWIP_MAX_SOCKETS=16
 CONFIG_BSP_SELECT_ESP32_P4_FUNCTION_EV_BOARD=y
 CONFIG_BSP_LCD_TYPE_1024_600=y
 
-# ---- 双帧缓冲防撕裂 ----
-# DPI 使用 2 个全帧缓冲 + LVGL AVOID_TEAR（FULL_REFRESH 模式），
-# 由 BSP 在 VSYNC 时整帧切换，消除滑动/刷新时的撕裂。
-# 双帧缓冲多占约 1.2MB PSRAM（1024x600x16bit 每帧）。
-# DIRECT_MODE 保持关闭：本工程用 FULL_REFRESH。
-CONFIG_BSP_LCD_DPI_BUFFER_NUMS=2
-CONFIG_BSP_DISPLAY_LVGL_AVOID_TEAR=y
-CONFIG_BSP_DISPLAY_LVGL_FULL_REFRESH=y
+# ---- 单帧缓冲 ----
+# 单帧缓冲；防撕裂在本工程时序下会造成帧缓冲交替露底，暂不启用，
+# 后续可用 bounce buffer 再评估。
+# DIRECT_MODE 保持关闭。
+CONFIG_BSP_LCD_DPI_BUFFER_NUMS=1
 
 # ---- flash 写入期间保活 RGB 刷屏（显示稳定性补丁 2）----
 # esp_ota_write 写 flash 时会关 cache，RGB LCD 的 ISR / 刷屏链路若还在 flash
