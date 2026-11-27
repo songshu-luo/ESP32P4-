@@ -20,14 +20,16 @@
 
 #include "esp_err.h"
 
+#include "app_params.h"
+
 /** 默认亮度（%）：与 main.c 的初始背光一致 */
-#define APP_SETTINGS_DEFAULT_BRIGHTNESS   (80)
+#define APP_SETTINGS_DEFAULT_BRIGHTNESS   PARAM_DEFAULT_BRIGHTNESS
 
 /** 息屏时的背光（%）。不用 0：全黑会被当成死机，30% 配合休眠壁纸仍能看见提示 */
-#define APP_SETTINGS_DIM_BRIGHTNESS       (30)
+#define APP_SETTINGS_DIM_BRIGHTNESS       PARAM_DIM_BRIGHTNESS
 
 /* 休眠壁纸自动轮播间隔（毫秒）。0 = 关闭轮播，只显示进入息屏时那一张 */
-#define APP_SETTINGS_SLEEP_ROTATE_MS      (180000)
+#define APP_SETTINGS_SLEEP_ROTATE_MS      PARAM_SLEEP_ROTATE_MS
 
 /**
  * @brief 初始化设置模块（创建互斥量、恢复默认值）

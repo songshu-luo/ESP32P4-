@@ -25,6 +25,7 @@
 
 #include "app_ui.h"
 #include "app_ui_internal.h"
+#include "app_params.h"
 
 #include <stdio.h>
 
@@ -102,7 +103,7 @@ static bool s_cards_live = false;
 /* 滚动结束后的「确认停稳」定时器：tabview 在 SCROLL_END 里还会启动
  * 吸附/惯性动画，而且 indev 发 SCROLL_END 时 scroll_obj 尚未清空，
  * lv_obj_is_scrolling() 当场看会一直是 true。这里等 40 ms 再看一次，
- * 真停了才淡回 183，避免在吸附动画里做 alpha 混合。 */
+ * 真停了才淡回 PARAM_CARD_OPA，避免在吸附动画里做 alpha 混合。 */
 static lv_timer_t *s_fade_tmr = NULL;
 
 /* LVGL 9 的动画 exec 签名是 (void *, int32_t)，不能直接挂
@@ -129,9 +130,9 @@ static void cards_set_opa_instant(lv_opa_t opa)
 
 /* 120 ms 内把卡片动画回半透明（滑动结束时用）。
  * 起点取卡片当前的不透明度而不是写死 255：tabview 吸附动画结束时
- * 会再发一次 SCROLL_END，那时卡片通常已经是 183，若强行从 255 重新
+ * 会再发一次 SCROLL_END，那时卡片通常已经是 PARAM_CARD_OPA，若强行从 255 重新
  * 淡入会看到一次「突然变亮再暗下去」的闪烁。正常路径（BEGIN 刚把
- * 它设成 255）仍然是 255 → 183。 */
+ * 它设成 255）仍然是 255 → PARAM_CARD_OPA。 */
 static void cards_fade_to(lv_opa_t opa)
 {
     for (int i = 0; i < s_card_cnt; i++) {
@@ -167,7 +168,7 @@ static void fade_check_cb(lv_timer_t *timer)
     if (cont == NULL || lv_obj_is_scrolling(cont)) {
         return;     /* 还在动：保持不透明，下个周期再看 */
     }
-    cards_fade_to(183);
+    cards_fade_to(PARAM_CARD_OPA);
     lv_timer_pause(timer);
 }
 
@@ -209,7 +210,7 @@ static void pages_scroll_end_cb(lv_event_t *e)
         lv_timer_resume(s_fade_tmr);
     } else {
         /* 理论上不会发生（定时器在 build_pages 里建好），兜底直接淡回 */
-        cards_fade_to(183);
+        cards_fade_to(PARAM_CARD_OPA);
     }
 }
 
@@ -219,7 +220,7 @@ lv_obj_t *ui_card(lv_obj_t *parent, int32_t w, int32_t h)
     lv_obj_remove_style_all(card);
     lv_obj_set_size(card, w, h);
     lv_obj_set_style_bg_color(card, COLOR_CARD, 0);
-    lv_obj_set_style_bg_opa(card, 183, 0);                 /* 72% 半透明 */
+    lv_obj_set_style_bg_opa(card, PARAM_CARD_OPA, 0);      /* 72% 半透明 */
     lv_obj_set_style_radius(card, 14, 0);
     lv_obj_set_style_border_width(card, 1, 0);
     lv_obj_set_style_border_color(card, lv_color_white(), 0);
@@ -261,7 +262,7 @@ static void build_status_bar(lv_obj_t *scr)
     lv_obj_set_size(bar, lv_pct(100), STATUS_BAR_H);
     lv_obj_set_style_bg_color(bar, COLOR_BAR, 0);
     /* 80% 半透明：状态栏不在 content 内，滑动时不重绘，可以长期半透明 */
-    lv_obj_set_style_bg_opa(bar, LV_OPA_80, 0);
+    lv_obj_set_style_bg_opa(bar, PARAM_BAR_OPA, 0);
     lv_obj_set_scrollable(bar, false);
 
     s_ctx.lamp = lv_obj_create(bar);
@@ -324,7 +325,7 @@ static void build_pages(lv_obj_t *scr)
     lv_obj_t *tab_bar = lv_tabview_get_tab_bar(tv);
     lv_obj_set_size(tab_bar, lv_pct(100), TAB_BAR_H);
     lv_obj_set_style_bg_color(tab_bar, COLOR_BAR, 0);
-    lv_obj_set_style_bg_opa(tab_bar, LV_OPA_80, 0);
+    lv_obj_set_style_bg_opa(tab_bar, PARAM_BAR_OPA, 0);
     lv_obj_set_style_radius(tab_bar, 0, 0);
     lv_obj_set_style_border_width(tab_bar, 0, 0);
     lv_obj_set_style_shadow_width(tab_bar, 0, 0);
@@ -441,13 +442,13 @@ static void status_poll_cb(lv_timer_t *timer)
     if (link.state != MQTT_LINK_ONLINE) {
         text  = "未知";
         color = COLOR_MUTED;
-    } else if (count == 0) {
+    } else if (count == 0 || (count - unknown) == 0) {
         text  = "等待设备";
         color = COLOR_MUTED;
     } else if (offline > 0) {
         text  = NULL;   /* 下面按数量格式化 */
         color = COLOR_ERR;
-    } else if (online == count) {
+    } else if (online == count - unknown) {
         text  = "在线";
         color = COLOR_OK;
     } else if (expired > 0) {

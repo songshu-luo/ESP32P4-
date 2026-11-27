@@ -8,6 +8,9 @@
  *   1. UI 每 500 ms 轮询一次，字符串比较 × 设备数 × 页面数没必要；
  *   2. 卡片布局需要「稳定顺序」，槽位一旦分配就不再变；
  *   3. 监控页上下翻页本质上就是在遍历这个槽位表。
+ *
+ * 设备清单来自编译期文件 device_display.h（APP 生成、工厂默认值兜底），
+ * 它同时决定三件事：白名单、中文显示名、槽位顺序。
  */
 
 #include "device_registry.h"
@@ -20,23 +23,9 @@
 
 #include "esp_log.h"
 
+#include "device_display.h"
+
 static const char *TAG = "dev_reg";
-
-/* 显示名表：device_id 是协议键，中文名只在这里做一次翻译。
- * 新增设备时在这里加一行即可；没登记的 id 直接显示原始 id（ASCII，屏幕上能看清）。
- * 注意：改了这里的中文就要重跑 tools/gen_cjk_font.sh。 */
-typedef struct {
-    const char *id;
-    const char *name;
-} known_device_t;
-
-static const known_device_t KNOWN_DEVICES[] = {
-    { "taishan-3m",   "泰山派 3M" },
-    { "windows-main", "Windows 主机" },
-    { "cloud-main",   "云服务器" },
-};
-
-#define KNOWN_COUNT ((int)(sizeof(KNOWN_DEVICES) / sizeof(KNOWN_DEVICES[0])))
 
 static SemaphoreHandle_t s_lock;
 static device_registry_entry_t s_slots[DEVICE_REGISTRY_MAX_DEVICES];
@@ -83,6 +72,13 @@ int device_registry_slot(const char *id, int id_len)
     }
 
     if (slot < 0) {
+        if (DEVICE_DISPLAY_ALLOW_UNKNOWN == 0) {
+            /* 清单即白名单：没登记的设备不上屏，也不占槽位。 */
+            xSemaphoreGive(s_lock);
+            ESP_LOGD(TAG, "device '%.*s' rejected by display list", id_len, id);
+            return -1;
+        }
+
         if (s_count >= DEVICE_REGISTRY_MAX_DEVICES) {
             xSemaphoreGive(s_lock);
             /* 槽位满了只告警不崩溃：多出来的设备不上屏，已有设备照常刷新。
@@ -94,19 +90,7 @@ int device_registry_slot(const char *id, int id_len)
         slot = s_count++;
         memcpy(s_slots[slot].id, id, (size_t)id_len);
         s_slots[slot].id[id_len] = '\0';
-
-        const char *name = NULL;
-        for (int i = 0; i < KNOWN_COUNT; i++) {
-            if (strcmp(KNOWN_DEVICES[i].id, s_slots[slot].id) == 0) {
-                name = KNOWN_DEVICES[i].name;
-                break;
-            }
-        }
-        if (name != NULL) {
-            snprintf(s_slots[slot].name, sizeof(s_slots[slot].name), "%s", name);
-        } else {
-            s_slots[slot].name[0] = '\0';   /* 空 = 未登记，UI 显示 id */
-        }
+        s_slots[slot].name[0] = '\0';   /* 空 = 未登记，UI 显示 id */
 
         ESP_LOGI(TAG, "slot %d = '%s' (%s)", slot, s_slots[slot].id,
                  s_slots[slot].name[0] ? s_slots[slot].name : "未登记");
@@ -176,6 +160,34 @@ esp_err_t device_registry_init(void)
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
         memset(s_slots, 0, sizeof(s_slots));
         s_count = 0;
+
+        int enabled_count = 0;
+        for (int i = 0; i < DEVICE_DISPLAY_COUNT; i++) {
+            if (DEVICE_DISPLAY[i].enabled != 0 && DEVICE_DISPLAY[i].id != NULL) {
+                enabled_count++;
+            }
+        }
+        if (enabled_count > DEVICE_REGISTRY_MAX_DEVICES) {
+            ESP_LOGW(TAG, "display list has %d enabled entries, only first %d used",
+                     enabled_count, DEVICE_REGISTRY_MAX_DEVICES);
+        }
+
+        /* 按清单顺序预填槽位：即使一台设备都没上线也保留空位，
+         * 总览页会画出「未接入设备」的空卡，监控页翻页也能翻到它。 */
+        for (int i = 0; i < DEVICE_DISPLAY_COUNT && s_count < DEVICE_REGISTRY_MAX_DEVICES; i++) {
+            const device_display_entry_t *entry = &DEVICE_DISPLAY[i];
+            if (entry->enabled == 0 || entry->id == NULL) {
+                continue;
+            }
+            snprintf(s_slots[s_count].id, sizeof(s_slots[s_count].id),
+                     "%s", entry->id);
+            snprintf(s_slots[s_count].name, sizeof(s_slots[s_count].name),
+                     "%s", entry->name ? entry->name : "");
+            ESP_LOGI(TAG, "slot %d = '%s' (%s)", s_count, s_slots[s_count].id,
+                     s_slots[s_count].name[0] ? s_slots[s_count].name : "未登记");
+            s_count++;
+        }
+
         xSemaphoreGive(s_lock);
     }
     s_initialized = true;

@@ -95,7 +95,7 @@ esp_err_t app_settings_init(void)
         return ESP_ERR_TIMEOUT;
     }
     s_brightness      = APP_SETTINGS_DEFAULT_BRIGHTNESS;
-    s_dim_timeout_ms  = 300000;  /* 默认 5 分钟（0 才是常亮） */
+    s_dim_timeout_ms  = PARAM_DIM_TIMEOUT_MS;  /* 0 才是常亮 */
     s_dimmed          = false;
     s_last_inactive   = 0;
     xSemaphoreGive(s_lock);

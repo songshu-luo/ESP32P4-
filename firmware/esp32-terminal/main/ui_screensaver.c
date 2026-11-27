@@ -22,6 +22,7 @@
  */
 
 #include "ui_screensaver.h"
+#include "app_params.h"
 
 #include <stdio.h>
 #include <time.h>
@@ -37,7 +38,7 @@
 
 #define CLOCK_TOP_Y        88                    /* 状态栏 56 之下，视觉中间偏上 */
 #define CLOCK_VALID_EPOCH  ((time_t)1700000000)  /* 早于 2023-11 视为未对时 */
-#define APP_UI_FADE_MS     300                   /* 壁纸交叉淡入时长（毫秒） */
+#define APP_UI_FADE_MS     PARAM_FADE_MS         /* 壁纸交叉淡入时长（毫秒） */
 
 static lv_obj_t  *s_root       = NULL;
 static lv_obj_t  *s_wall       = NULL;
@@ -45,7 +46,6 @@ static lv_obj_t  *s_wall2      = NULL;
 static lv_obj_t  *s_clock      = NULL;
 static lv_obj_t  *s_btn_next   = NULL;   /* 右上角「切换壁纸」按钮 */
 static lv_obj_t  *s_hint       = NULL;   /* 没有任何壁纸时的提示文字 */
-static lv_timer_t *s_clock_tmr = NULL;
 static int        s_last_min   = -1;   /* 上次渲染的分钟；-1 = 尚未有效对时 */
 
 static bool       s_visible    = false;
@@ -256,7 +256,7 @@ void ui_screensaver_init(void)
     lv_obj_set_clickable(s_hint, false);   /* 触摸照样冒泡到 s_root 唤醒 */
     lv_obj_set_hidden(s_hint, true);
 
-    s_clock_tmr = lv_timer_create(clock_timer_cb, 1000, NULL);
+    (void)lv_timer_create(clock_timer_cb, 1000, NULL);
 
     /* 默认隐藏 */
     lv_obj_set_hidden(s_root, true);

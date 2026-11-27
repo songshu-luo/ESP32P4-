@@ -21,3 +21,6 @@ mosquitto.passwd
 *.bak-*
 __pycache__/
 *.pyc
+
+firmware/esp32-terminal/main/app_params.h
+firmware/esp32-terminal/main/device_display.h
