@@ -91,16 +91,6 @@ static void log_board_info(void)
     ESP_LOGI(TAG, "============================================");
 }
 
-static void ota_mqtt_data_cb(const char *topic, int topic_len,
-                             const char *data, int data_len)
-{
-    (void)topic;
-    (void)topic_len;
-    (void)data;
-    (void)data_len;
-    ota_update_on_mqtt_data();
-}
-
 void app_main(void)
 {
     /* 日志钩子必须最先安装：log_board_info() 的板级信息也要进环形缓冲，
@@ -197,9 +187,7 @@ void app_main(void)
         } else {
             mqtt_link_add_data_cb(device_metrics_on_message);
             mqtt_link_add_data_cb(device_status_on_message);
-            mqtt_link_add_data_cb(ota_mqtt_data_cb);
             ESP_LOGI(TAG, "parsers ready: registry + metrics + status hooked to mqtt data events");
-            ESP_LOGI(TAG, "ota rollback probe hooked to first mqtt data");
         }
     }
     if (err != ESP_OK) {

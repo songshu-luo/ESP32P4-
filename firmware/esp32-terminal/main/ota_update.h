@@ -4,8 +4,9 @@
  * 设计约束：
  *   - 不阻塞 UI / 网络启动；检查与下载都在独立任务里完成；
  *   - 固件从泰山派 HTTP 服务拉取，先校验 manifest 与 SHA256，再切槽；
- *   - 新槽首次启动为 PENDING_VERIFY，MQTT 收到首帧后标记 valid；
- *   - 120 秒内没有首帧则调用 esp_ota_mark_app_invalid_rollback_and_reboot()。
+ *   - 新槽首次启动为 PENDING_VERIFY，本地四条自检
+ *     （配置健全 / UI 帧计数增长 / netif 已创建 / HTTP 已启动）全部通过后标记 valid；
+ *   - 120 秒内四条自检未全部通过则调用 esp_ota_mark_app_invalid_rollback_and_reboot()。
  */
 
 #pragma once
@@ -49,9 +50,6 @@ esp_err_t ota_update_request_check(void);
 
 /** 请求下载并升级（非阻塞）。 */
 esp_err_t ota_update_request_update(void);
-
-/** MQTT 收到任意数据时调用：首次数据到达即确认新固件有效。 */
-void ota_update_on_mqtt_data(void);
 
 /** 是否正在检查/下载/校验。 */
 bool ota_update_is_busy(void);

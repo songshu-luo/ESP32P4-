@@ -35,12 +35,9 @@
 
 #include "app_settings.h"
 #include "app_ui.h"
+#include "ota_web.h"
 
 static const char *TAG = "ota_update";
-
-/* ota_web.c 提供：HTTP 服务是否已启动（不依赖是否拿到 IP）。
- * ota_web.h 不在本次改动范围内，这里做局部声明，避免改头文件。 */
-extern bool ota_web_httpd_ready(void);
 
 /* 泰山派常驻 HTTP 服务（只读目录 /home/lckfb/esp32-ota） */
 #define OTA_MANIFEST_URL        "http://192.168.0.156:8080/version.json"
@@ -226,11 +223,10 @@ static void rollback_timer_cb(void *arg)
 #define OTA_SELFCHECK_TASK_STACK    (4096)
 #define OTA_SELFCHECK_TASK_PRIO     (5)
 
-/* 配置合理性范围：亮度 10..100；息屏超时 0（常亮）或 30 s..1 h */
-#define OTA_CFG_BRIGHTNESS_MIN      (10)
-#define OTA_CFG_BRIGHTNESS_MAX      (100)
-#define OTA_CFG_DIM_TIMEOUT_MIN_MS  (30000u)
-#define OTA_CFG_DIM_TIMEOUT_MAX_MS  (3600000u)
+/* 配置合理性范围：亮度 0..255；息屏超时 0（常亮）或不超过 24 h */
+#define OTA_CFG_BRIGHTNESS_MIN      (0)
+#define OTA_CFG_BRIGHTNESS_MAX      (255)
+#define OTA_CFG_DIM_TIMEOUT_MAX_MS  (86400000u)   /* 24 小时 */
 
 /* 配置健全结果：init 时用 app_settings 初始化结果算一次并存起来，
  * 后续自检只读这份快照，不再访问 NVS，也不新增任何写入。 */
@@ -246,9 +242,8 @@ static bool settings_snapshot_is_sane(void)
                  OTA_CFG_BRIGHTNESS_MIN, OTA_CFG_BRIGHTNESS_MAX);
         return false;
     }
-    if (dim_ms != 0 &&
-        (dim_ms < OTA_CFG_DIM_TIMEOUT_MIN_MS || dim_ms > OTA_CFG_DIM_TIMEOUT_MAX_MS)) {
-        ESP_LOGW(TAG, "自检：息屏超时 %u ms 不合理", (unsigned)dim_ms);
+    if (dim_ms > OTA_CFG_DIM_TIMEOUT_MAX_MS) {
+        ESP_LOGW(TAG, "自检：息屏超时 %u ms 超过 24 小时", (unsigned)dim_ms);
         return false;
     }
     return true;
@@ -349,12 +344,6 @@ static void ota_selfcheck_task(void *arg)
      * 保持「超时即回滚」只有一条执行路径。 */
     ESP_LOGW(TAG, "120 秒自检窗口结束，仍有条件未满足，等待回滚定时器");
     vTaskDelete(NULL);
-}
-
-/* 保留符号以兼容 main.c 里已有的回调挂接点，但不再用 MQTT 首帧确认固件：
- * 新固件是否有效完全由本地自检四条判据决定。 */
-void ota_update_on_mqtt_data(void)
-{
 }
 
 /* ------------------------------------------------------------ manifest */
