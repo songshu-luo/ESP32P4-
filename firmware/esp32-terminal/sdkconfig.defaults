@@ -60,6 +60,17 @@ CONFIG_BSP_LCD_DPI_BUFFER_NUMS=2
 CONFIG_BSP_DISPLAY_LVGL_AVOID_TEAR=y
 CONFIG_BSP_DISPLAY_LVGL_FULL_REFRESH=y
 
+# ---- flash 写入期间保活 RGB 刷屏（显示稳定性补丁 2）----
+# esp_ota_write 写 flash 时会关 cache，RGB LCD 的 ISR / 刷屏链路若还在 flash
+# 里就会停摆，面板一整帧喂不上数据 → 闪一下。下面两个开关把 RGB 的 ISR 与
+# 数据搬移代码放进 IRAM，并允许在 VSYNC 中断里重启刷屏，从而在 cache 关停
+# 期间继续供帧。代价：IRAM 占用增加（ISR 及其调用的函数常驻内部 RAM），
+# 相应的 DRAM 可用量减少；本工程 IRAM 尚有余量。
+# 注意：CONFIG_GDMA_ISR_HANDLER_IN_IRAM 由 CONFIG_LCD_RGB_ISR_IRAM_SAFE 自动
+# select，不在此手写。
+CONFIG_LCD_RGB_ISR_IRAM_SAFE=y
+CONFIG_LCD_RGB_RESTART_IN_VSYNC=y
+
 # ---- LVGL 9 ----
 CONFIG_LV_CONF_SKIP=y
 CONFIG_LV_BUILD_EXAMPLES=n

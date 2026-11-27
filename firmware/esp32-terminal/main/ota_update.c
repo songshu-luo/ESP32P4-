@@ -494,11 +494,19 @@ static esp_err_t download_and_install(const ota_manifest_t *manifest)
     esp_http_client_config_t cfg = {
         .url = manifest->url,
         .timeout_ms = 30000,
-        .buffer_size = 8192,
+        /* 16KB 收发缓冲：每次 esp_ota_write 的块更大，写 flash 时 cache 关停的
+         * 次数相应减少，RGB 刷屏被卡住的窗口也随之变短。 */
+        .buffer_size = 16384,
         .keep_alive_enable = true,
     };
 
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (client == NULL) {
+        /* 16KB 缓冲在 init 时 malloc，失败则退回原来的 8KB，保证 OTA 仍能跑。 */
+        ESP_LOGW(TAG, "16KB HTTP 缓冲分配失败，回退到 8192");
+        cfg.buffer_size = 8192;
+        client = esp_http_client_init(&cfg);
+    }
     if (client == NULL) {
         esp_ota_abort(handle);
         return ESP_ERR_NO_MEM;
