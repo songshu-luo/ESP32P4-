@@ -24,3 +24,14 @@ uint32_t app_ui_frame_count(void);
  * 没有背景图时什么也不做（保持纯色底）。调用前必须已持有 LVGL 锁。
  */
 void app_ui_background_refresh(void);
+
+/*
+ * OTA 期间视觉冻结遮罩（升级进度）
+ *
+ * 只做「视觉覆盖」，不暂停、不删除任何 lv_timer：status_poll_cb 的帧计数
+ * 是 OTA 自检四条判据之一，定时器必须照常跑。遮罩本身懒创建，首次 begin
+ * 时建好，之后复用。三个函数内部自行加/解 LVGL 锁，调用方无需持锁。
+ */
+void app_ui_ota_overlay_begin(void);
+void app_ui_ota_overlay_progress(int percent);
+void app_ui_ota_overlay_end(void);

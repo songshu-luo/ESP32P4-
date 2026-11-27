@@ -494,7 +494,7 @@ static esp_err_t download_and_install(const ota_manifest_t *manifest)
     esp_http_client_config_t cfg = {
         .url = manifest->url,
         .timeout_ms = 30000,
-        .buffer_size = 4096,
+        .buffer_size = 8192,
         .keep_alive_enable = true,
     };
 
@@ -565,6 +565,11 @@ static esp_err_t download_and_install(const ota_manifest_t *manifest)
         mbedtls_sha256_update(&sha, buf, (size_t)r);
         downloaded += (size_t)r;
         status_progress(downloaded, total);
+        /* 视觉层的进度：百分比节流在 app_ui 内部做（≥5% 或 ≥1000 ms） */
+        if (total > 0) {
+            int percent = (int)((downloaded * 100ULL) / total);
+            app_ui_ota_overlay_progress(percent);
+        }
     }
 
     free(buf);
@@ -596,6 +601,7 @@ static esp_err_t download_and_install(const ota_manifest_t *manifest)
     }
 
     status_set(OTA_STATE_VERIFYING, "下载完成，正在校验镜像");
+    app_ui_ota_overlay_progress(100);
     err = esp_ota_end(handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_ota_end failed: %s", esp_err_to_name(err));
@@ -610,6 +616,7 @@ static esp_err_t download_and_install(const ota_manifest_t *manifest)
 
     ESP_LOGI(TAG, "OTA 写入完成，切换到槽 %s，准备重启", update->label);
     status_set(OTA_STATE_SUCCESS, "升级成功，正在重启");
+    app_ui_ota_overlay_end();
     return ESP_OK;
 }
 
@@ -660,9 +667,13 @@ static void ota_do_update(void)
     status_set_available(manifest.version, manifest.size);
     status_set(OTA_STATE_DOWNLOADING, "开始下载固件");
 
+    /* 进入下载状态：只做视觉冻结（遮罩覆盖），定时器一律照常运行 */
+    app_ui_ota_overlay_begin();
+
     err = download_and_install(&manifest);
     if (err != ESP_OK) {
         status_set_error("固件升级失败", esp_err_to_name(err));
+        app_ui_ota_overlay_end();
         return;
     }
 

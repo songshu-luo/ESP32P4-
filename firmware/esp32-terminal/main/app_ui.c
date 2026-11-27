@@ -37,6 +37,8 @@
 
 #include "fonts/cjk_fonts.h"
 
+#include "bsp/esp-bsp.h"
+
 /* UI 槽位数组按 UI_DEVICE_SLOTS 排布，必须与 registry 上限一致 */
 _Static_assert(UI_DEVICE_SLOTS == DEVICE_REGISTRY_MAX_DEVICES,
                "UI_DEVICE_SLOTS 必须等于 DEVICE_REGISTRY_MAX_DEVICES");
@@ -258,6 +260,161 @@ lv_obj_t *ui_label(lv_obj_t *parent, const lv_font_t *font,
     return label;
 }
 
+/* ---------------------------------------------------------------- OTA 视觉冻结遮罩 */
+
+/* 业务页面容器句柄（tabview）。OTA 期间只给它加 HIDDEN 做视觉冻结，
+ * 不暂停定时器、不删除控件；end 时原样清掉标志。 */
+static lv_obj_t *s_pages_tv = NULL;
+
+/* 遮罩懒创建：首次 begin 时建好，之后复用，避免每次升级都重建控件 */
+/* app_ui_build() 传进来的 display，begin 时用它取活动屏幕
+ * （避免 lv_display_get_screen_active(NULL) 的弃用路径） */
+static lv_display_t *s_disp = NULL;
+
+static lv_obj_t *s_ota_overlay = NULL;
+static lv_obj_t *s_ota_bar = NULL;
+static lv_obj_t *s_ota_pct = NULL;
+
+/* progress 节流状态：百分比变化 ≥5 或距上次刷新 ≥1000 ms 才更新 */
+static int      s_ota_last_pct = -1;
+static uint32_t s_ota_last_ms  = 0;
+
+/**
+ * 懒创建全屏遮罩：深色不透明底 + 标题 / 副标题 + 进度条 + 百分比。
+ *
+ * 只盖一层视觉，不碰任何 lv_timer。遮罩是 scr 的最后一个子对象并
+ * move_foreground()，确保盖在状态栏和页面之上。
+ */
+static void ota_overlay_create(lv_obj_t *scr)
+{
+    s_ota_overlay = lv_obj_create(scr);
+    lv_obj_remove_style_all(s_ota_overlay);
+    lv_obj_set_pos(s_ota_overlay, 0, 0);
+    lv_obj_set_size(s_ota_overlay, lv_pct(100), lv_pct(100));
+    lv_obj_set_style_bg_color(s_ota_overlay, COLOR_BG, 0);
+    lv_obj_set_style_bg_opa(s_ota_overlay, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(s_ota_overlay, 0, 0);
+    lv_obj_set_style_border_width(s_ota_overlay, 0, 0);
+    lv_obj_set_style_pad_all(s_ota_overlay, 0, 0);
+    lv_obj_set_scrollable(s_ota_overlay, false);
+    /* 视觉冻结：遮罩吸收触摸，避免误触底下的页面控件 */
+    lv_obj_add_flag(s_ota_overlay, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *title = ui_label(s_ota_overlay, &lv_font_cjk_28, COLOR_TEXT,
+                               "正在升级固件");
+    lv_obj_align(title, LV_ALIGN_CENTER, 0, -70);
+
+    lv_obj_t *sub = ui_label(s_ota_overlay, &lv_font_cjk_20, COLOR_WARN,
+                             "请勿断电");
+    lv_obj_align(sub, LV_ALIGN_CENTER, 0, -10);
+
+    s_ota_bar = lv_bar_create(s_ota_overlay);
+    lv_obj_set_size(s_ota_bar, 520, 16);
+    lv_obj_align(s_ota_bar, LV_ALIGN_CENTER, 0, 60);
+    lv_bar_set_range(s_ota_bar, 0, 100);
+    lv_bar_set_value(s_ota_bar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(s_ota_bar, COLOR_CARD, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_ota_bar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_ota_bar, COLOR_ACCENT, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(s_ota_bar, LV_OPA_COVER, LV_PART_INDICATOR);
+
+    s_ota_pct = ui_label(s_ota_overlay, &lv_font_cjk_20, COLOR_TEXT, "0%");
+    lv_obj_align(s_ota_pct, LV_ALIGN_CENTER, 0, 100);
+
+    lv_obj_add_flag(s_ota_overlay, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_ota_overlay);
+}
+
+void app_ui_ota_overlay_begin(void)
+{
+    if (!bsp_display_lock(0)) {
+        return;
+    }
+
+    lv_obj_t *scr = lv_display_get_screen_active(s_disp);
+    if (scr == NULL) {
+        bsp_display_unlock();
+        return;
+    }
+
+    if (s_ota_overlay == NULL) {
+        ota_overlay_create(scr);
+    }
+
+    /* 隐藏业务页面：只加 HIDDEN 标志，容器本身和定时器都原样保留 */
+    if (s_pages_tv != NULL) {
+        lv_obj_add_flag(s_pages_tv, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    s_ota_last_pct = -1;
+    s_ota_last_ms  = 0;
+    lv_bar_set_value(s_ota_bar, 0, LV_ANIM_OFF);
+    lv_label_set_text(s_ota_pct, "0%");
+
+    lv_obj_clear_flag(s_ota_overlay, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_ota_overlay);
+
+    bsp_display_unlock();
+}
+
+void app_ui_ota_overlay_progress(int percent)
+{
+    if (percent < 0) {
+        percent = 0;
+    }
+    if (percent > 100) {
+        percent = 100;
+    }
+
+    if (!bsp_display_lock(0)) {
+        return;
+    }
+
+    if (s_ota_overlay == NULL || s_ota_bar == NULL || s_ota_pct == NULL) {
+        bsp_display_unlock();
+        return;
+    }
+
+    /* 节流：变化 ≥5% 或距上次刷新 ≥1000 ms 才重绘，降低下载期间刷新开销 */
+    const uint32_t now = lv_tick_get();
+    const bool pct_changed = (s_ota_last_pct < 0) ||
+                             (percent - s_ota_last_pct >= 5) ||
+                             (s_ota_last_pct - percent >= 5);
+    const bool time_elapsed = (s_ota_last_ms == 0) ||
+                              ((uint32_t)(now - s_ota_last_ms) >= 1000u);
+    if (!pct_changed && !time_elapsed) {
+        bsp_display_unlock();
+        return;
+    }
+
+    s_ota_last_pct = percent;
+    s_ota_last_ms  = now;
+
+    lv_bar_set_value(s_ota_bar, percent, LV_ANIM_OFF);
+    lv_label_set_text_fmt(s_ota_pct, "%d%%", percent);
+
+    bsp_display_unlock();
+}
+
+void app_ui_ota_overlay_end(void)
+{
+    if (!bsp_display_lock(0)) {
+        return;
+    }
+
+    if (s_pages_tv != NULL) {
+        lv_obj_remove_flag(s_pages_tv, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_ota_overlay != NULL) {
+        lv_obj_add_flag(s_ota_overlay, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    s_ota_last_pct = -1;
+    s_ota_last_ms  = 0;
+
+    bsp_display_unlock();
+}
+
 /* ---------------------------------------------------------------- 顶部状态栏 */
 
 /**
@@ -323,6 +480,8 @@ static void tab_changed_cb(lv_event_t *e)
 static void build_pages(lv_obj_t *scr)
 {
     lv_obj_t *tv = lv_tabview_create(scr);
+    /* 记住页面容器句柄：OTA 遮罩只对这里加/清 HIDDEN，不重构页面结构 */
+    s_pages_tv = tv;
     lv_obj_set_pos(tv, 0, STATUS_BAR_H);
     lv_obj_set_size(tv, lv_pct(100), LV_VER_RES - STATUS_BAR_H);
     lv_tabview_set_tab_bar_position(tv, LV_DIR_TOP);
@@ -556,6 +715,7 @@ void app_ui_background_refresh(void)
 
 void app_ui_build(lv_display_t *disp)
 {
+    s_disp = disp;
     lv_obj_t *scr = lv_display_get_screen_active(disp);
     /* 旧界面（含 content）马上要被清掉，先把引用它的停稳定时器删掉 */
     if (s_fade_tmr != NULL) {
@@ -566,6 +726,13 @@ void app_ui_build(lv_display_t *disp)
     /* lv_obj_clean 已删掉旧卡片，登记表里的指针全部失效；重新构建时清零 */
     s_card_cnt = 0;
     s_cards_live = false;
+    /* 旧页面容器和遮罩也已被 lv_obj_clean 删除，句柄一并清空（下次 begin 重建遮罩） */
+    s_pages_tv = NULL;
+    s_ota_overlay = NULL;
+    s_ota_bar = NULL;
+    s_ota_pct = NULL;
+    s_ota_last_pct = -1;
+    s_ota_last_ms = 0;
     lv_obj_set_style_bg_color(scr, COLOR_BG, 0);
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
