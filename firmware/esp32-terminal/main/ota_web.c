@@ -25,6 +25,7 @@
 #include "cJSON.h"
 
 #include "eth_link.h"
+#include "http_ingest.h"
 #include "ota_update.h"
 
 static const char *TAG = "ota_web";
@@ -182,8 +183,13 @@ static void ota_web_task(void *arg)
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 8;
-    config.stack_size = 4096;
+    /* 4 条 OTA URI + 3 条 /api/v1 下（ingest / devices / devices 通配），留 5 条余量
+     * （D01：不新起第二个服务器） */
+    config.max_uri_handlers = 12;
+    config.stack_size = 5120;
+    /* PATCH /api/v1/devices/{id} 必须靠通配匹配；默认的精确匹配会把 "*" 当普通字符。
+     * 其余 URI 模板不含通配符，httpd_uri_match_wildcard() 对它们等价于精确匹配。 */
+    config.uri_match_fn = httpd_uri_match_wildcard;
 
     esp_err_t err = httpd_start(&s_server, &config);
     if (err != ESP_OK) {
@@ -224,6 +230,18 @@ static void ota_web_task(void *arg)
         httpd_register_uri_handler(s_server, &check_uri) != ESP_OK ||
         httpd_register_uri_handler(s_server, &update_uri) != ESP_OK) {
         ESP_LOGE(TAG, "register uri failed");
+        httpd_stop(s_server);
+        s_server = NULL;
+        s_started = false;
+        s_httpd_ready = false;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    /* 四条 OTA URI 之后注册 /api/v1/{id}（D01）：ingest / devices / devices 通配。
+     * 失败就整体停掉 httpd——半套 API 比明确不可用更难排查。 */
+    if (http_api_register(s_server) != ESP_OK) {
+        ESP_LOGE(TAG, "api register failed");
         httpd_stop(s_server);
         s_server = NULL;
         s_started = false;

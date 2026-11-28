@@ -30,6 +30,8 @@
 typedef struct {
     char id[DEVICE_REGISTRY_ID_LEN];     /*!< 协议键，来自主题 */
     char name[DEVICE_REGISTRY_NAME_LEN]; /*!< 中文显示名；空串表示未知设备，UI 直接显示 id */
+    bool enabled;                        /*!< 运行时启用状态（PATCH 只改这里，不写 NVS） */
+    bool enabled_default;                /*!< 上电默认值，来自 device_display.h 的 enabled */
 } device_registry_entry_t;
 
 /**
@@ -68,3 +70,17 @@ int device_registry_count(void);
 
 /** 读一个槽位；下标越界时填零（id 为空串） */
 void device_registry_get(int slot, device_registry_entry_t *out);
+
+/**
+ * @brief 运行时启用 / 禁用一台设备
+ *
+ * 只改内存里的 enabled 标志，**绝不写 NVS**：重新上电后回到
+ * device_display.h 清单里的默认值。被禁用的槽位不再接收任何帧
+ * （HTTP 返回 403 disabled，MQTT 帧直接丢弃），快照保留最后一帧。
+ *
+ * @return slot 越界或未初始化时返回 ESP_ERR_INVALID_ARG，否则 ESP_OK
+ */
+esp_err_t device_registry_set_enabled(int slot, bool enabled);
+
+/** 槽位是否启用；越界返回 false */
+bool device_registry_is_enabled(int slot);

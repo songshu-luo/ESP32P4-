@@ -29,12 +29,6 @@
 
 static const char *TAG = "metrics";
 
-/* 只认 hub/v1/devices/{device_id}/metrics；device_id 的解析交给 device_registry */
-#define TOPIC_SUFFIX     "metrics"
-
-/* 单帧 JSON 最大长度。实际约 400 B，给 4 KB 余量，超了直接丢弃不解析。 */
-#define MAX_PAYLOAD      (4096)
-
 static SemaphoreHandle_t s_lock;
 static device_metrics_t  s_snapshot[DEVICE_REGISTRY_MAX_DEVICES];
 static int64_t           s_last_arrival_us[DEVICE_REGISTRY_MAX_DEVICES];  /* 0 = 从未收到 */
@@ -282,7 +276,7 @@ static int flatten_netifs(const cJSON *network, device_metrics_t *dst)
 /* ------------------------------------------------------------ 解析 */
 
 /** 把一帧 JSON 拆进 dst。返回 false 表示信封不合格，调用方不应采纳。 */
-static bool parse_envelope(const cJSON *root, device_metrics_t *dst)
+bool device_metrics_parse(const cJSON *root, device_metrics_t *dst)
 {
     const cJSON *ver = cJSON_GetObjectItemCaseSensitive(root, "schema_version");
     if (!cJSON_IsNumber(ver)) {
@@ -510,87 +504,85 @@ static bool parse_envelope(const cJSON *root, device_metrics_t *dst)
         dst->uptime_seconds = (uint32_t)v;
     }
 
+    /* 解析成功即标记有效：调用方在 parse 阶段就能拿到和旧实现一致的语义 */
+    dst->valid = true;
     return true;
 }
 
 /* ------------------------------------------------------------ 对外接口 */
 
-void device_metrics_on_message(const char *topic, int topic_len,
-                               const char *data, int data_len)
+void device_metrics_commit(int slot, const device_metrics_t *next)
 {
-    if (!s_initialized || topic == NULL || data == NULL) {
-        return;
-    }
-
-    /* 主题过滤 + device_id 解析都交给 device_registry：只有恰好四段的
-     * hub/v1/devices/{id}/metrics 才会通过，其余一律忽略。 */
-    const int slot = device_registry_slot_from_topic(topic, topic_len, TOPIC_SUFFIX);
-    if (slot < 0) {
-        return;
-    }
-
-    if (data_len <= 0 || data_len > MAX_PAYLOAD) {
-        ESP_LOGW(TAG, "payload size %d out of range, dropped", data_len);
-        return;
-    }
-
-    /* 直接解析 MQTT 缓冲区，不做拷贝：
-     *   - 本函数跑在 esp-mqtt 任务里，默认栈只有 6 KB，再开 4 KB 的栈缓冲会溢出；
-     *   - cJSON_ParseWithLength() 是按长度解析的有界接口，不要求 NUL 结尾，
-     *     也不会越过 data_len 读到下一个报文的字节。 */
-    cJSON *root = cJSON_ParseWithLength(data, (size_t)data_len);
-    if (root == NULL) {
-        ESP_LOGW(TAG, "JSON parse failed (%d bytes), frame dropped", data_len);
-        return;
-    }
-
-    /* 先解析到临时变量，成功后一次性换上去：解析中途失败不会污染上一帧 */
-    device_metrics_t next;
-    memset(&next, 0, sizeof(next));
-    next.valid = true;
-
-    const bool ok = parse_envelope(root, &next);
-    cJSON_Delete(root);
-
-    if (!ok) {
+    if (!s_initialized || next == NULL ||
+        slot < 0 || slot >= DEVICE_REGISTRY_MAX_DEVICES) {
         return;
     }
 
     const int64_t now_us = esp_timer_get_time();
 
+    /* 日志要用的几个小字段先抄出来：不能在这里再复制一份 2 KB 的
+     * device_metrics_t —— ingest worker 的栈只有 4096 字节，帧本身已经
+     * 占了约 2.3 KB。 */
+    bool     log_now = false;
+    uint32_t frame_count = 0;
+    bool     has_cpu = false, has_mem = false, has_soc = false, has_disk = false;
+    bool     has_gpu_usage = false, has_gpu_temp = false;
+    double   cpu = 0, mem = 0, soc = 0, disk = 0, gpu_usage = 0, gpu_temp = 0;
+    int      processes_len = 0, process_count = -1, net_any = 0;
+    int      disks_len = 0, containers_len = 0, container_count = -1, checks_count = 0;
+
     if (s_lock != NULL && xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
-        next.frame_count = s_snapshot[slot].frame_count + 1;
-        /* 保留上一次的帧数之外，其余整份替换 —— 字段缺失要真的清掉，
-         * 不能沿用上一帧的旧值，否则「内存温度没了」会显示成「温度没变」。 */
-        s_snapshot[slot] = next;
+        /* 帧数之外整份替换 —— 字段缺失要真的清掉，不能沿用上一帧的旧值，
+         * 否则「内存温度没了」会显示成「温度没变」。 */
+        const uint32_t prev = s_snapshot[slot].frame_count;
+        s_snapshot[slot] = *next;
+        s_snapshot[slot].frame_count = prev + 1;
         s_last_arrival_us[slot] = now_us;
+
+        const device_metrics_t *st = &s_snapshot[slot];
+        frame_count = st->frame_count;
+        has_cpu = st->has_cpu;
+        cpu = st->cpu_percent;
+        has_mem = st->has_mem;
+        mem = st->mem_percent;
+        has_soc = st->has_soc;
+        soc = st->soc_celsius;
+        has_disk = st->has_disk;
+        disk = st->disk_percent;
+        has_gpu_usage = st->has_gpu_usage;
+        gpu_usage = st->gpu_percent;
+        has_gpu_temp = st->has_gpu_temp;
+        gpu_temp = st->gpu_celsius;
+        processes_len = st->processes_len;
+        process_count = st->has_process_count ? (int)st->process_count : -1;
+        net_any = (st->has_net_rx || st->has_net_tx) ? 1 : 0;
+        disks_len = st->disks_len;
+        containers_len = st->containers_len;
+        container_count = st->has_container_count ? (int)st->container_count : -1;
+        checks_count = st->checks_count;
         xSemaphoreGive(s_lock);
+        log_now = (frame_count == 1 || frame_count % 30 == 0);
     }
 
     /* 只在首帧和每 30 帧打一次，避免 2 秒一条刷屏盖住其他日志。
      * 缺字段时按协议要求打 n/a，不用 0 冒充。 */
-    if (next.frame_count == 1 || next.frame_count % 30 == 0) {
-        char cpu[12] = "n/a", mem[12] = "n/a", soc[12] = "n/a", disk[12] = "n/a";
-        char gpu[20] = "n/a";
-        if (next.has_cpu)  { snprintf(cpu,  sizeof(cpu),  "%.1f%%", next.cpu_percent); }
-        if (next.has_mem)  { snprintf(mem,  sizeof(mem),  "%.1f%%", next.mem_percent); }
-        if (next.has_soc)  { snprintf(soc,  sizeof(soc),  "%.1fC",  next.soc_celsius); }
-        if (next.has_disk) { snprintf(disk, sizeof(disk), "%.1f%%", next.disk_percent); }
-        if (next.has_gpu_usage || next.has_gpu_temp) {
+    if (log_now) {
+        char cpu_s[12] = "n/a", mem_s[12] = "n/a", soc_s[12] = "n/a", disk_s[12] = "n/a";
+        char gpu_s[20] = "n/a";
+        if (has_cpu)  { snprintf(cpu_s,  sizeof(cpu_s),  "%.1f%%", cpu); }
+        if (has_mem)  { snprintf(mem_s,  sizeof(mem_s),  "%.1f%%", mem); }
+        if (has_soc)  { snprintf(soc_s,  sizeof(soc_s),  "%.1fC",  soc); }
+        if (has_disk) { snprintf(disk_s, sizeof(disk_s), "%.1f%%", disk); }
+        if (has_gpu_usage || has_gpu_temp) {
             char util[12] = "n/a", temp[12] = "n/a";
-            if (next.has_gpu_usage) { snprintf(util, sizeof(util), "%.0f%%", next.gpu_percent); }
-            if (next.has_gpu_temp)  { snprintf(temp, sizeof(temp), "%.0fC",  next.gpu_celsius); }
-            snprintf(gpu, sizeof(gpu), "%s/%s", util, temp);
+            if (has_gpu_usage) { snprintf(util, sizeof(util), "%.0f%%", gpu_usage); }
+            if (has_gpu_temp)  { snprintf(temp, sizeof(temp), "%.0fC",  gpu_temp); }
+            snprintf(gpu_s, sizeof(gpu_s), "%s/%s", util, temp);
         }
         ESP_LOGI(TAG, "device %d frame #%u  cpu %s  gpu %s  mem %s  soc %s  disk %s  proc %d/%d  net %d  disks %d  cont %d/%d  chk %d",
-                 slot, (unsigned)next.frame_count, cpu, gpu, mem, soc, disk,
-                 next.processes_len,
-                 next.has_process_count ? (int)next.process_count : -1,
-                 (next.has_net_rx || next.has_net_tx) ? 1 : 0,
-                 next.disks_len,
-                 next.containers_len,
-                 next.has_container_count ? (int)next.container_count : -1,
-                 next.checks_count);
+                 slot, (unsigned)frame_count, cpu_s, gpu_s, mem_s, soc_s, disk_s,
+                 processes_len, process_count, net_any,
+                 disks_len, containers_len, container_count, checks_count);
     }
 }
 

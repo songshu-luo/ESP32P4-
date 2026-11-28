@@ -30,6 +30,8 @@
 #include "background.h"
 #include "ui_screensaver.h"
 #include "wall_sd.h"
+#include "device_auth.h"
+#include "device_ingest.h"
 #include "device_metrics.h"
 #include "device_registry.h"
 #include "device_status.h"
@@ -152,6 +154,37 @@ void app_main(void)
         ESP_LOGE(TAG, "ota update init failed: %s", esp_err_to_name(ota_err));
     }
 
+    /* 批次 B：鉴权（含 nvs_flash_init）→ 数据层 → 采样线程。
+     * 必须在 ota_web_start_async() 之前，因为 httpd 起来时就要注册 ingest URI；
+     * 也必须在 mqtt_link_start_async() 之前，因为回调要在首帧到达前挂好。
+     * 各 init 失败只记日志，不 abort、不 return（沿用现有风格）。 */
+    esp_err_t auth_err = device_auth_init();
+    if (auth_err != ESP_OK) {
+        ESP_LOGE(TAG, "device auth init failed: %s (api returns 503 no_token)",
+                 esp_err_to_name(auth_err));
+    }
+    esp_err_t reg_err = device_registry_init();
+    if (reg_err != ESP_OK) {
+        ESP_LOGE(TAG, "device registry init failed: %s", esp_err_to_name(reg_err));
+    }
+    esp_err_t met_err = device_metrics_init();
+    if (met_err != ESP_OK) {
+        ESP_LOGE(TAG, "device metrics init failed: %s", esp_err_to_name(met_err));
+    }
+    esp_err_t sta_err = device_status_init();
+    if (sta_err != ESP_OK) {
+        ESP_LOGE(TAG, "device status init failed: %s", esp_err_to_name(sta_err));
+    }
+    esp_err_t ing_err = device_ingest_init();
+    if (ing_err != ESP_OK) {
+        ESP_LOGE(TAG, "device ingest init failed: %s (ingest returns 503 not_ready)",
+                 esp_err_to_name(ing_err));
+    }
+    const esp_err_t smp_err = device_status_start_sampler();
+    if (smp_err != ESP_OK) {
+        ESP_LOGE(TAG, "link sampler start failed: %s", esp_err_to_name(smp_err));
+    }
+
     /* 网络在后台任务里起来，屏幕立刻可用；IP 会在界面底部自动出现 */
     esp_err_t err = eth_link_start_async();
     if (err != ESP_OK) {
@@ -172,28 +205,13 @@ void app_main(void)
 
     /* MQTT 也自己等以太网就绪，所以这里紧接着启动即可，不会互相阻塞 */
     err = mqtt_link_start_async();
-    if (err == ESP_OK) {
-        /* 三个模块都必须在 MQTT 开始收包之前就绪：
-         * registry 先分配槽位表，metrics/status 才能把消息按槽位存放；
-         * on_message 在未初始化时会直接丢弃消息，而不是缓存。 */
-        const esp_err_t r_err = device_registry_init();
-        const esp_err_t m_err = device_metrics_init();
-        const esp_err_t s_err = device_status_init();
-        if (r_err != ESP_OK || m_err != ESP_OK || s_err != ESP_OK) {
-            ESP_LOGE(TAG, "parser init failed: registry=%s metrics=%s status=%s",
-                     esp_err_to_name(r_err), esp_err_to_name(m_err),
-                     esp_err_to_name(s_err));
-            err = (r_err != ESP_OK) ? r_err : (m_err != ESP_OK) ? m_err : s_err;
-        } else {
-            mqtt_link_add_data_cb(device_metrics_on_message);
-            mqtt_link_add_data_cb(device_status_on_message);
-            ESP_LOGI(TAG, "parsers ready: registry + metrics + status hooked to mqtt data events");
-        }
-    }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "mqtt start failed: %s", esp_err_to_name(err));
     } else {
-        ESP_LOGI(TAG, "mqtt link starting in background");
+        /* 数据回调只注册一个（D04）：device_ingest 内部自己按主题
+         * 分辨 metrics / status，再分别调 parse + commit。 */
+        mqtt_link_add_data_cb(device_ingest_on_mqtt);
+        ESP_LOGI(TAG, "mqtt link starting in background, ingest hooked");
     }
 
     ESP_LOGI(TAG, "S2-e multi-device ready - backlight %d%%", APP_BACKLIGHT_PERCENT);

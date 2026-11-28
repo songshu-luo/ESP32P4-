@@ -20,6 +20,8 @@
 
 #include "esp_err.h"
 
+#include "cJSON.h"
+
 /* 上屏数量上限：RK3576 实测 6 个温区，服务一般 1~3 个。
  * 上限比实际需求略大，解析层不做静默截断以外的假设（超出的部分会被丢弃并计数）。 */
 #define DEVICE_METRICS_MAX_ZONES    (8)
@@ -251,18 +253,29 @@ typedef struct {
 /**
  * @brief 初始化互斥锁与全部空快照
  *
- * 必须在注册 MQTT 数据回调之前调用（device_metrics_on_message 在未初始化时直接返回）。
+ * 必须在 device_ingest_init() / MQTT 回调注册之前调用。
  */
 esp_err_t device_metrics_init(void);
 
 /**
- * @brief 收到一条 MQTT 消息时调用
+ * @brief 把一帧 metrics 信封（schema_version + valid_for_seconds + payload）解析进 dst
  *
- * 内部自己过滤主题（只认 hub/v1/devices/{id}/metrics），其余消息直接忽略，
- * 所以 mqtt_link 可以无脑把所有消息都转发进来。
+ * 只解析、不写快照：调用方（device_ingest）可以先把 metrics 与 status 都解析成功，
+ * 再统一 commit，避免半帧落盘。失败时不改动 dst 之外的任何状态。
+ *
+ * @param root  cJSON 根对象（完整的 MQTT 信封，不是 payload）
+ * @param dst   调用方清零后的目标结构；成功时 valid 置 true
+ * @return 信封 / 必填字段不合格时返回 false
  */
-void device_metrics_on_message(const char *topic, int topic_len,
-                               const char *data, int data_len);
+bool device_metrics_parse(const cJSON *root, device_metrics_t *dst);
+
+/**
+ * @brief 把一帧已解析成功的 metrics 写入槽位快照
+ *
+ * 内部加锁整份替换（字段缺失要真的清掉，不能沿用旧值），帧数 +1，
+ * 并更新「最近到达时刻」。日志仍按原节奏（首帧 + 每 30 帧）打。
+ */
+void device_metrics_commit(int slot, const device_metrics_t *next);
 
 /**
  * @brief 取某个设备槽位的快照（已含 age_ms / expired 现算字段）

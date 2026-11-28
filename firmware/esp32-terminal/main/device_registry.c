@@ -95,6 +95,9 @@ int device_registry_slot(const char *id, int id_len)
         memcpy(s_slots[slot].id, id, (size_t)id_len);
         s_slots[slot].id[id_len] = '\0';
         s_slots[slot].name[0] = '\0';   /* 空 = 未登记，UI 显示 id */
+        /* 运行时动态分配的槽位没有清单默认值，按启用处理 */
+        s_slots[slot].enabled = true;
+        s_slots[slot].enabled_default = true;
 
         ESP_LOGI(TAG, "slot %d = '%s' (%s)", slot, s_slots[slot].id,
                  s_slots[slot].name[0] ? s_slots[slot].name : "未登记");
@@ -153,6 +156,40 @@ void device_registry_get(int slot, device_registry_entry_t *out)
     xSemaphoreGive(s_lock);
 }
 
+esp_err_t device_registry_set_enabled(int slot, bool enabled)
+{
+    if (!s_initialized || s_lock == NULL ||
+        slot < 0 || slot >= DEVICE_REGISTRY_MAX_DEVICES) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    /* 只改内存，绝不写 NVS：D17 要求运行时启停不落 flash。 */
+    if (slot < s_count) {
+        s_slots[slot].enabled = enabled;
+    } else {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_INVALID_ARG;
+    }
+    xSemaphoreGive(s_lock);
+    return ESP_OK;
+}
+
+bool device_registry_is_enabled(int slot)
+{
+    if (!s_initialized || s_lock == NULL ||
+        slot < 0 || slot >= DEVICE_REGISTRY_MAX_DEVICES) {
+        return false;
+    }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) != pdTRUE) {
+        return false;
+    }
+    const bool enabled = (slot < s_count) && s_slots[slot].enabled;
+    xSemaphoreGive(s_lock);
+    return enabled;
+}
+
 esp_err_t device_registry_init(void)
 {
     if (s_lock == NULL) {
@@ -187,6 +224,10 @@ esp_err_t device_registry_init(void)
                      "%s", entry->id);
             snprintf(s_slots[s_count].name, sizeof(s_slots[s_count].name),
                      "%s", entry->name ? entry->name : "");
+            /* 运行时启用标志：上电时与清单一致，PATCH 只改 enabled，不写 NVS，
+             * 所以重新上电一定回到清单默认值。 */
+            s_slots[s_count].enabled = (entry->enabled != 0);
+            s_slots[s_count].enabled_default = s_slots[s_count].enabled;
             ESP_LOGI(TAG, "slot %d = '%s' (%s)", s_count, s_slots[s_count].id,
                      s_slots[s_count].name[0] ? s_slots[s_count].name : "未登记");
             s_count++;
