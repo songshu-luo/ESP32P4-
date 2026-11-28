@@ -411,6 +411,7 @@ static void add_device(cJSON *devices, int slot)
     cJSON_AddStringToObject(dev, "boot_id", meta.boot_id);
     cJSON_AddNumberToObject(dev, "seq", (double)meta.seq);
     cJSON_AddBoolToObject(dev, "source_reset", meta.source_reset);
+    cJSON_AddNumberToObject(dev, "dropped_duplicates", (double)meta.dropped_duplicates);
     cJSON_AddStringToObject(dev, "last_channel", channel_name(meta.last_channel));
     cJSON_AddItemToObject(dev, "probe", cJSON_CreateNull());
 

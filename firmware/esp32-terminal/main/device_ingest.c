@@ -85,6 +85,7 @@ static SemaphoreHandle_t s_meta_lock;
 static SemaphoreHandle_t s_stage_lock;   /* 串行化 HTTP 帧的临时缓冲 */
 static ingest_slot_meta_t s_meta[DEVICE_REGISTRY_MAX_DEVICES];
 static ingest_frame_t    s_stage;        /* init 前是零值，D20：热路径不 malloc */
+static ingest_frame_t    s_discard;      /* 队列满时接收最旧帧的落点（由 s_stage_lock 保护） */
 static bool              s_ready;
 
 /* ------------------------------------------------------------ 小工具 */
@@ -389,10 +390,18 @@ int device_ingest_accept_http(const char *json, size_t len)
         s_stage.offline_signal = status_is_offline(status_env);
     }
 
-    const bool queued = (xQueueSend(s_queue, &s_stage, pdMS_TO_TICKS(200)) == pdTRUE);
+    bool queued = (xQueueSend(s_queue, &s_stage, pdMS_TO_TICKS(200)) == pdTRUE);
+    if (!queued) {
+        /* D10 原口径：队列满时覆盖最旧的一帧，只保最新帧。
+         * s_discard 是静态缓冲，避免在 httpd 的 5 KB 栈上再放一个 2.3 KB 的帧；
+         * 此处 s_stage_lock 已被本函数持有，独占 s_discard 是安全的。 */
+        (void)xQueueReceive(s_queue, &s_discard, 0);
+        queued = (xQueueSend(s_queue, &s_stage, 0) == pdTRUE);
+        ESP_LOGW(TAG, "ingest queue full, oldest frame dropped (slot %d)", slot);
+    }
     if (!queued) {
         xSemaphoreGive(s_stage_lock);
-        ESP_LOGW(TAG, "ingest queue full, frame dropped (slot %d)", slot);
+        ESP_LOGW(TAG, "ingest queue send failed after evict (slot %d)", slot);
         rc = INGEST_RC_INTERNAL;
         goto done;
     }
