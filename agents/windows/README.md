@@ -25,6 +25,7 @@
 | `windows_agent.py` | 主循环、MQTT、LWT、信封构造 |
 | `metrics.py` | ctypes 采集（`GetSystemTimes` / `GlobalMemoryStatusEx` / `GetDiskFreeSpaceExW`） |
 | `config.py` | 读 `%ProgramData%\taishan-hub\windows-agent.env` |
+| `../common/sender.py` | 双发通道（MQTT 回调 + HTTP worker）；部署时拷到脚本同级的 `common\` |
 | `windows-agent.env.example` | 配置模板（真实密码不在此文件） |
 | `install-windows.ps1` | 生成配置、注册开机启动任务 |
 
@@ -47,6 +48,41 @@ python windows_agent.py
 ```bash
 mosquitto_sub -h 127.0.0.1 -u <ops 账号> -P <ops 密码> -t 'hub/v1/devices/windows-main/#' -v
 ```
+
+## 双发配置（批次 C）
+
+Agent 现在同时走 MQTT 和 HTTP，任意一路断了另一路还在。三个新键写在
+`%ProgramData%\taishan-hub\windows-agent.env`：
+
+| 键 | 取值 | 说明 |
+| --- | --- | --- |
+| `PUSH_MODE` | `mqtt` / `http` / `both` | 默认 `both`；老部署没写这个键也能跑 |
+| `PUSH_TARGET` | `http://192.168.0.100` | ESP32 的 base URL，路径固定 `/api/v1/ingest` |
+| `DEVICE_TOKEN` | 32 hex | 固件 `/api/v1/ingest` 的 Bearer token，**不写进仓库** |
+
+```
+PUSH_MODE=both
+PUSH_TARGET=http://192.168.0.100
+DEVICE_TOKEN=<向部署者索取>
+```
+
+降级行为：`PUSH_MODE` 含 `http` 但 `DEVICE_TOKEN` 为空（或 `PUSH_TARGET` 非法）时，
+Agent **不会起不来**，只打一条 `未配置 DEVICE_TOKEN，降级为纯 MQTT` 的 ERROR，
+然后按纯 MQTT 继续跑。`PUSH_MODE` 写了三个取值以外的东西则直接 `ConfigError`，
+进程以退出码 2 结束。
+
+日志里怎么看走的哪一路：
+
+```
+HTTP 双发已启用：mode=both target=http://192.168.0.100 platform=windows boot_id=a1b2c3d4e5f6
+HTTP 汇总：ok=120 fail=0 drop_local=3 drop_big=0 当前退避=1.0s     ← 每 60 s 一行
+HTTP 401：DEVICE_TOKEN 无效，保留最新帧，30 s 后重试
+HTTP 已恢复（status 帧送达）
+```
+
+只看到 `HTTP 双发未启用：mode=mqtt` 就说明 HTTP 分支没开。`drop_local` 涨说明
+HTTP 发得比采集慢（正常只在断网时出现）；`drop_big` 涨说明单帧超过固件的
+8 KiB 上限，那是采集端字段膨胀，需要减字段而不是调超时。
 
 ## 字段约定（哪些是 null）
 

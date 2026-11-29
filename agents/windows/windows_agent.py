@@ -21,6 +21,7 @@ import logging.handlers
 import signal
 import socket
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -32,6 +33,20 @@ except ImportError:  # pragma: no cover
     raise
 
 from config import PROGRAMDATA, AgentConfig, ConfigError, load_config
+
+try:
+    from common.sender import Sender
+except ModuleNotFoundError as _exc:  # 只有「找不到 common 包」才走回退
+    if _exc.name not in ("common", "common.sender"):
+        raise
+    # 仓库里 common/ 在 agents/ 下；部署时它与脚本同目录，直接 import 即可
+    import pathlib
+    for _base in pathlib.Path(__file__).resolve().parents:
+        if (_base / "agents" / "common" / "sender.py").is_file():
+            sys.path.insert(0, str(_base / "agents"))
+            break
+    from common.sender import Sender
+
 from metrics import (
     CpuSample,
     clock_synced,
@@ -162,8 +177,11 @@ class Agent:
         self._cfg = cfg
         self._running = True
         self._seq = 0
+        self._seq_lock = threading.Lock()
         self._cache = MetricCache(cfg)
         self._client = self._build_client()
+        # MQTT 侧只给回调，Sender 不持有 paho 对象，也不导入 paho（R2）
+        self._sender = Sender(cfg, mqtt_publish=self._mqtt_publish)
 
     # ---------- MQTT ----------
 
@@ -211,24 +229,35 @@ class Agent:
     # ---------- 消息构造 ----------
 
     def _envelope(self, *, valid_for: int, payload: dict[str, Any]) -> dict[str, Any]:
-        self._seq += 1
+        # paho 的网络线程（on_connect）与主循环都会调这里，seq 必须加锁
+        with self._seq_lock:
+            self._seq += 1
+            seq = self._seq
         return {
             "schema_version": self._cfg.schema_version,
             "device_id": self._cfg.device_id,
             "timestamp_utc": utc_now_iso(),
-            "message_id": f"{self._cfg.device_id}-{self._seq}",
+            "message_id": f"{self._cfg.device_id}-{seq}",
             "valid_for_seconds": valid_for,
             "payload": payload,
         }
 
-    def _publish(self, topic: str, envelope: dict[str, Any], *, retain: bool) -> None:
+    def _mqtt_publish(self, topic: str, envelope: dict[str, Any], retain: bool):
+        """Sender 的 MQTT 回调；返回 paho 的 MQTTMessageInfo 供 offline 等确认。
+
+        断线时不 publish：paho 会把 QoS1 消息排队，broker 恢复后一次性灌回去，
+        既没有意义又挤占发送窗口。HTTP 通道不受影响。
+        """
+        if not self._client.is_connected():
+            return None
         info = self._client.publish(topic, json.dumps(envelope), qos=1, retain=retain)
         if info.rc != mqtt.MQTT_ERR_SUCCESS:
             LOG.warning("发布失败 topic=%s rc=%s", topic, info.rc)
+        return info
 
     def _publish_status(self) -> None:
         cfg = self._cfg
-        self._publish(cfg.status_topic, self._envelope(
+        self._sender.send("status", self._envelope(
             valid_for=cfg.status_valid_for,
             payload={
                 "state": "online",
@@ -242,7 +271,7 @@ class Agent:
 
     def _publish_metrics(self) -> None:
         cfg = self._cfg
-        self._publish(cfg.metrics_topic, self._envelope(
+        self._sender.send("metrics", self._envelope(
             valid_for=cfg.metrics_valid_for,
             payload=self._cache.snapshot(),
         ), retain=False)
@@ -259,21 +288,28 @@ class Agent:
         self._client.loop_start()
 
         next_metrics = now
-        next_status = now
+        # 首次 status 交给 on_connect 发（连上就发）。主循环这里错开一个周期：
+        # 固件单设备限流 2 req/s，启动瞬间 metrics + status + on_connect status
+        # 会挤成 3 个请求，白白吃一个 429。
+        next_status = now + cfg.status_interval
         while self._running:
             now = time.monotonic()
             self._cache.refresh(now)
 
-            if self._client.is_connected():
-                if now >= next_metrics:
-                    self._publish_metrics()
-                    next_metrics = now + cfg.metrics_interval
-                if now >= next_status:
-                    self._publish_status()
-                    next_status = now + cfg.status_interval
+            # 不再看 is_connected：MQTT 断开时 HTTP 仍要按 2 s / 5 s 继续发，
+            # 这是批次 C「任意一路断了另一路还在」的关键。MQTT 侧由回调自己跳过。
+            if now >= next_metrics:
+                self._publish_metrics()
+                next_metrics = now + cfg.metrics_interval
+            if now >= next_status:
+                self._publish_status()
+                next_status = now + cfg.status_interval
             time.sleep(cfg.loop_tick)
 
         self._publish_offline()
+        # 先让 HTTP 线程把最后一帧（offline）发出去，再断开 MQTT；
+        # 最多等 2 s，网络卡住也不能拖住关停（D15）。
+        self._sender.close(timeout=2.0)
         self._client.loop_stop()
         self._client.disconnect()
         return 0
@@ -281,12 +317,17 @@ class Agent:
     def stop(self, *_args) -> None:
         LOG.info("收到退出信号，准备断开")
         self._running = False
+        # 唤醒 sender 的等待，让退出路径立刻进到发送 offline 那一步
+        self._sender.wake()
 
     def _publish_offline(self) -> None:
+        """正常退出时显式发 offline：MQTT retained + HTTP 各一帧（D15）。
+
+        LWT 只在异常断开时由 Broker 代发；任务计划程序停止属于正常断开。
+        MQTT 已断时也不能跳过——HTTP 通道仍然可用，正是双发的价值。
+        """
         cfg = self._cfg
-        if not self._client.is_connected():
-            return
-        info = self._client.publish(cfg.status_topic, json.dumps(self._envelope(
+        info = self._sender.send("status", self._envelope(
             valid_for=cfg.status_valid_for,
             payload={
                 "state": "offline",
@@ -296,7 +337,9 @@ class Agent:
                 "uptime_seconds": 0,
                 "clock_synced": False,
             },
-        )), qos=1, retain=True)
+        ), retain=True)
+        if info is None:
+            return
         try:
             try:
                 info.wait_for_publish(timeout=3)
@@ -332,6 +375,16 @@ def _setup_logging() -> None:
         LOG.addHandler(fh)
     except OSError as exc:
         LOG.warning("无法写日志文件 %s：%s（只输出到控制台）", LOG_FILE, exc)
+
+    # sender 是独立 logger（R7 要求名字固定为 "sender"），不是 windows-agent 的
+    # 子 logger，不会自动继承这里的 handler。不桥接的话它的 INFO 汇总只会掉进
+    # lastResort（stderr），pythonw 下等于没有日志。
+    sender_log = logging.getLogger("sender")
+    sender_log.setLevel(logging.INFO)
+    sender_log.propagate = False
+    for handler in LOG.handlers:
+        if handler not in sender_log.handlers:   # 重复调 _setup_logging 不叠加
+            sender_log.addHandler(handler)
 
 
 def main() -> int:

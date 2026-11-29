@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 DEFAULT_CREDENTIALS_PATH = "/etc/taishan-hub/credentials.env"
 DEFAULT_AGENT_ENV_PATH = "/etc/taishan-hub/agent.env"
 
+VALID_PUSH_MODES = ("mqtt", "http", "both")
+
 
 class ConfigError(RuntimeError):
     """配置缺失或非法。"""
@@ -67,6 +69,13 @@ class AgentConfig:
     # 需要上报的挂载点（屏幕磁盘卡逐行显示）；留空则只报 disk_path 一个
     disk_paths: tuple[str, ...] = field(default_factory=lambda: ("/",))
 
+    # 批次 C：MQTT + HTTP 双发（与 Windows Agent 同构）。
+    # 键名前缀沿用 HUB_；缺 token 时 Sender 降级成纯 MQTT（D05）。
+    push_mode: str = "both"
+    push_target: str = ""
+    device_token: str = ""
+    platform: str = "taishan"
+
     @property
     def status_topic(self) -> str:
         return f"hub/v1/devices/{self.device_id}/status"
@@ -97,6 +106,13 @@ def load_config(
     disk_paths = tuple(s.strip() for s in disk_paths_raw.split(",") if s.strip())
     disk_path = values.get("HUB_DISK_PATH", "/")
 
+    push_mode = values.get("HUB_PUSH_MODE", "both").strip().lower() or "both"
+    if push_mode not in VALID_PUSH_MODES:
+        raise ConfigError(
+            f"HUB_PUSH_MODE 取值非法：{push_mode!r}"
+            f"（只接受 {' / '.join(VALID_PUSH_MODES)}）"
+        )
+
     return AgentConfig(
         device_id=values.get("HUB_DEVICE_ID", "taishan-3m"),
         broker_host=values.get("MOSQUITTO_HOST", "127.0.0.1"),
@@ -107,6 +123,9 @@ def load_config(
         disk_path=disk_path,
         disk_paths=disk_paths or (disk_path,),
         checks_profile=values.get("HUB_CHECKS_PROFILE", "taishan").strip() or "taishan",
+        push_mode=push_mode,
+        push_target=values.get("HUB_PUSH_TARGET", "").strip(),
+        device_token=values.get("HUB_DEVICE_TOKEN", "").strip(),
     )
 
 

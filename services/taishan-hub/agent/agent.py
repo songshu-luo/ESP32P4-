@@ -18,6 +18,7 @@ import json
 import logging
 import signal
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -31,6 +32,21 @@ except ImportError:  # pragma: no cover
     raise
 
 from config import AgentConfig, ConfigError, load_config
+
+try:
+    from common.sender import Sender
+except ModuleNotFoundError as _exc:  # 只有「找不到 common 包」才走回退
+    if _exc.name not in ("common", "common.sender"):
+        raise
+    # 仓库里 common/ 在 agents/ 下；装到 /opt 时用 install-agent.sh 一并拷过去，
+    # 与 agent.py 同级，直接 import 即可。
+    import pathlib
+    for _base in pathlib.Path(__file__).resolve().parents:
+        if (_base / "agents" / "common" / "sender.py").is_file():
+            sys.path.insert(0, str(_base / "agents"))
+            break
+    from common.sender import Sender
+
 from metrics import (
     clock_synced,
     cpu_usage_percent,
@@ -140,8 +156,11 @@ class Agent:
         self._cfg = cfg
         self._running = True
         self._seq = 0
+        self._seq_lock = threading.Lock()
         self._cache = MetricCache(cfg)
         self._client = self._build_client()
+        # MQTT 侧只给回调，Sender 不持有 paho 对象，也不导入 paho（R2）
+        self._sender = Sender(cfg, mqtt_publish=self._mqtt_publish)
 
     # ---------- MQTT ----------
 
@@ -198,20 +217,31 @@ class Agent:
     # ---------- 消息构造 ----------
 
     def _envelope(self, *, state: str, valid_for: int, payload: dict[str, Any]) -> dict[str, Any]:
-        self._seq += 1
+        # paho 的网络线程（on_connect）与主循环都会调这里，seq 必须加锁
+        with self._seq_lock:
+            self._seq += 1
+            seq = self._seq
         return {
             "schema_version": self._cfg.schema_version,
             "device_id": self._cfg.device_id,
             "timestamp_utc": utc_now_iso(),
-            "message_id": f"{self._cfg.device_id}-{self._seq}",
+            "message_id": f"{self._cfg.device_id}-{seq}",
             "valid_for_seconds": valid_for,
             "payload": payload,
         }
 
-    def _publish(self, topic: str, envelope: dict[str, Any], *, retain: bool) -> None:
+    def _mqtt_publish(self, topic: str, envelope: dict[str, Any], retain: bool):
+        """Sender 的 MQTT 回调；返回 paho 的 MQTTMessageInfo 供 offline 等确认。
+
+        断线时不 publish：paho 会把 QoS1 消息排队，broker 恢复后一次性灌回去。
+        HTTP 通道不受影响。
+        """
+        if not self._client.is_connected():
+            return None
         info = self._client.publish(topic, json.dumps(envelope), qos=1, retain=retain)
         if info.rc != mqtt.MQTT_ERR_SUCCESS:
             LOG.warning("发布失败 topic=%s rc=%s", topic, info.rc)
+        return info
 
     def _publish_status(self) -> None:
         cfg = self._cfg
@@ -227,7 +257,7 @@ class Agent:
                 "clock_synced": clock_synced(),
             },
         )
-        self._publish(cfg.status_topic, envelope, retain=True)
+        self._sender.send("status", envelope, retain=True)
 
     def _publish_metrics(self) -> None:
         cfg = self._cfg
@@ -236,7 +266,7 @@ class Agent:
             valid_for=cfg.metrics_valid_for,
             payload=self._cache.snapshot(),
         )
-        self._publish(cfg.metrics_topic, envelope, retain=False)
+        self._sender.send("metrics", envelope, retain=False)
 
     # ---------- 主循环 ----------
 
@@ -251,23 +281,29 @@ class Agent:
         self._client.loop_start()
 
         next_metrics = now
-        next_status = now
+        # 首次 status 交给 on_connect 发（连上就发）。主循环这里错开一个周期：
+        # 固件单设备限流 2 req/s，启动瞬间 metrics + status + on_connect status
+        # 会挤成 3 个请求，白白吃一个 429。
+        next_status = now + cfg.status_interval
         while self._running:
             now = time.monotonic()
             self._cache.refresh(now)
 
-            if self._client.is_connected():
-                # 发布节奏由 protocol/topics-v1.md §4.2 规定：
-                # metrics 2 s，status 5 s。不能跟着 loop_tick 走。
-                if now >= next_metrics:
-                    self._publish_metrics()
-                    next_metrics = now + cfg.metrics_interval
-                if now >= next_status:
-                    self._publish_status()
-                    next_status = now + cfg.status_interval
+            # 发布节奏由 protocol/topics-v1.md §4.2 规定：
+            # metrics 2 s，status 5 s。不能跟着 loop_tick 走。
+            # 不看 is_connected：MQTT 断开时 HTTP 仍要继续发（批次 C），
+            # MQTT 侧由回调自己跳过。
+            if now >= next_metrics:
+                self._publish_metrics()
+                next_metrics = now + cfg.metrics_interval
+            if now >= next_status:
+                self._publish_status()
+                next_status = now + cfg.status_interval
             time.sleep(cfg.loop_tick)
 
         self._publish_offline()
+        # 先让 HTTP 把最后一帧（offline）发出去，最多等 2 s（D15）
+        self._sender.close(timeout=2.0)
         self._client.loop_stop()
         self._client.disconnect()
         return 0
@@ -275,6 +311,8 @@ class Agent:
     def stop(self, *_args) -> None:
         LOG.info("收到退出信号，准备断开")
         self._running = False
+        # 唤醒 sender 的等待，让退出路径立刻进到发送 offline 那一步
+        self._sender.wake()
 
     def _publish_offline(self) -> None:
         """主动关闭时显式发一条 offline。
@@ -284,8 +322,6 @@ class Agent:
         订阅方虽然有 valid_for_seconds 兜底，但让状态立刻正确更好。
         """
         cfg = self._cfg
-        if not self._client.is_connected():
-            return
         envelope = self._envelope(
             state="offline",
             valid_for=cfg.status_valid_for,
@@ -298,7 +334,9 @@ class Agent:
                 "clock_synced": False,
             },
         )
-        info = self._client.publish(cfg.status_topic, json.dumps(envelope), qos=1, retain=True)
+        info = self._sender.send("status", envelope, retain=True)
+        if info is None:
+            return
         try:
             # loop_start() 的后台线程负责收发；这里只等这一帧确认送达。
             # paho 1.6.x 的 wait_for_publish() 不接受 timeout 参数，2.x 才接受。

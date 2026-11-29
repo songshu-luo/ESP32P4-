@@ -39,7 +39,11 @@ install -d -m 755 -o root -g root "$INSTALL_DIR"
 for f in "$CONF_SRC"/agent/*.py; do
   install -m 644 -o root -g root "$f" "$INSTALL_DIR/$(basename "$f")"
 done
-ls -l "$INSTALL_DIR"
+# 批次 C：HTTP 双发模块与 agent.py 同目录，import common.sender 才成立
+install -d -m 755 -o root -g root "$INSTALL_DIR/common"
+install -m 644 -o root -g root "$CONF_SRC/../../agents/common/__init__.py" "$INSTALL_DIR/common/__init__.py"
+install -m 644 -o root -g root "$CONF_SRC/../../agents/common/sender.py" "$INSTALL_DIR/common/sender.py"
+ls -l "$INSTALL_DIR" "$INSTALL_DIR/common"
 
 msg "3/5 写 agent.env（已存在则保留）"
 if [ ! -f "$HUB_DIR/agent.env" ]; then

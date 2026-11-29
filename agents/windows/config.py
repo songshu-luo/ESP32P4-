@@ -73,6 +73,12 @@ class AgentConfig:
     disk_path: str = "C:\\"
     service_names: tuple[str, ...] = ()
 
+    # 批次 C：MQTT + HTTP 双发。缺 token 时 Sender 会降级成纯 MQTT（D05）。
+    push_mode: str = "both"
+    push_target: str = ""
+    device_token: str = ""
+    platform: str = "windows"
+
     @property
     def status_topic(self) -> str:
         return f"hub/v1/devices/{self.device_id}/status"
@@ -91,7 +97,10 @@ _OVERRIDABLE = (
     "WINDOWS_DEVICE_ID", "MOSQUITTO_HOST", "MOSQUITTO_PORT",
     "WINDOWS_AGENT_USER", "WINDOWS_AGENT_PASS",
     "WINDOWS_DISK_PATH", "WINDOWS_SERVICES",
+    "PUSH_MODE", "PUSH_TARGET", "DEVICE_TOKEN",
 )
+
+_VALID_PUSH_MODES = ("mqtt", "http", "both")
 
 
 def load_config(env_path: "Path | str | None" = None) -> AgentConfig:
@@ -119,6 +128,12 @@ def load_config(env_path: "Path | str | None" = None) -> AgentConfig:
     except ValueError as exc:
         raise ConfigError(f"MOSQUITTO_PORT 不是整数：{values.get('MOSQUITTO_PORT')!r}") from exc
 
+    push_mode = values.get("PUSH_MODE", "both").strip().lower() or "both"
+    if push_mode not in _VALID_PUSH_MODES:
+        raise ConfigError(
+            f"PUSH_MODE 取值非法：{push_mode!r}（只接受 {' / '.join(_VALID_PUSH_MODES)}）"
+        )
+
     return AgentConfig(
         device_id=values.get("WINDOWS_DEVICE_ID", "windows-main"),
         broker_host=required("MOSQUITTO_HOST"),
@@ -127,4 +142,7 @@ def load_config(env_path: "Path | str | None" = None) -> AgentConfig:
         password=required("WINDOWS_AGENT_PASS"),
         disk_path=values.get("WINDOWS_DISK_PATH", "C:\\"),
         service_names=_parse_services(values.get("WINDOWS_SERVICES", "W32Time")),
+        push_mode=push_mode,
+        push_target=values.get("PUSH_TARGET", "").strip(),
+        device_token=values.get("DEVICE_TOKEN", "").strip(),
     )
