@@ -46,6 +46,10 @@ FORBIDDEN_BACKOFF = 30.0      # 403（D12）：固定 30 s
 
 SUMMARY_INTERVAL = 60.0
 
+# 两帧 HTTP 之间的最小间隔：固件单设备限流 2 req/s，启动瞬间 metrics +
+# status 容易撞在同一秒，这里留 0.5 s 余量。
+MIN_POST_INTERVAL = 0.5
+
 VALID_MODES = ("mqtt", "http", "both")
 KINDS = ("metrics", "status")
 
@@ -98,6 +102,7 @@ class Sender:
         self._streak = 0
         self._backoff = BACKOFF_STEPS[0]
         self._next_at = 0.0
+        self._last_post_at = 0.0
         self._last_summary = time.monotonic()
 
         # HTTP 连接
@@ -227,6 +232,7 @@ class Sender:
                 "drop_local": self._drop_local,
                 "drop_big": self._drop_big,
                 "backoff": round(self._backoff, 2),
+                "min_interval": MIN_POST_INTERVAL,
                 "pending_metrics": self._slots["metrics"] is not None,
                 "pending_status": self._slots["status"] is not None,
                 "thread_alive": self._worker.is_alive() if self._worker else False,
@@ -306,8 +312,12 @@ class Sender:
                         self._cond.wait(timeout=1.0)
                         continue
 
-                    if now < self._next_at:
-                        self._cond.wait(timeout=min(self._next_at - now, 1.0))
+                    # 两个条件必须同时满足：退避到期，且距上一帧已过最小间隔。
+                    # 只差最小间隔时短等剩余时间，不忙等。
+                    next_allowed = max(self._next_at,
+                                       self._last_post_at + MIN_POST_INTERVAL)
+                    if now < next_allowed:
+                        self._cond.wait(timeout=min(next_allowed - now, 1.0))
                         continue
 
                     # 正常路径按 seq 从小到大发：固件只接受 seq 严格递增的帧，
@@ -487,6 +497,9 @@ class Sender:
 
     def _post(self, body: bytes) -> tuple[int, str]:
         """POST 一帧；断线 / 读超时后重建连接，同帧再试一次（D13）。"""
+        # 真正发起请求的瞬间就占用最小间隔：失败了也算，避免连续重试打限流。
+        with self._cond:
+            self._last_post_at = time.monotonic()
         last_exc = None
         for attempt in (1, 2):
             try:
