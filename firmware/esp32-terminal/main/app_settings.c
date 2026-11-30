@@ -21,23 +21,40 @@
 
 #include "app_settings.h"
 
+#include "settings_store.h"
+
 #include "ui_screensaver.h"
 #include "wall_sd.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
+#include "esp_log.h"
+#include "esp_timer.h"
+
 #include "lvgl.h"
 
 #include "bsp/esp-bsp.h"
 
-#define BRIGHTNESS_MIN      (10)
-#define BRIGHTNESS_MAX      (100)
+#define BRIGHTNESS_MIN          (10)
+#define BRIGHTNESS_MAX          (100)
+
+/* NVS 里的息屏超时上限：4 个按钮最大是 5 分钟，这里放宽到 1 小时，
+ * 既拦住乱写的值，也给以后加更长的选项留余量。 */
+#define DIM_TIMEOUT_MAX_MS      (3600000)
+
+/* 防抖窗口：setter 只置脏，最后一次改动后静置 2 秒才落盘。
+ * 必须以 esp_timer 为准——OTA/日志卡顿时 lv_tick 会被拖慢。 */
+#define SAVE_DEBOUNCE_US        (2000000)
+
+static const char *TAG = "settings";
 
 static SemaphoreHandle_t s_lock;
 static int               s_brightness = APP_SETTINGS_DEFAULT_BRIGHTNESS;
 static uint32_t          s_dim_timeout_ms;
 static bool              s_dimmed;
+static bool              s_dirty;           /* 内存值比 NVS 新，等待落盘 */
+static int64_t           s_dirty_since_us;  /* 最近一次 setter 的 esp_timer 时刻 */
 static uint32_t          s_last_inactive;   /* 上一拍的 inactive 值 */
 static uint32_t          s_rotate_next_ms;  /* 下次轮播的时刻（lv_tick_get 的 ms） */
 
@@ -80,6 +97,27 @@ static int clamp_brightness(int percent)
     return percent;
 }
 
+/* 从 NVS 读回来的值同样不可信：亮度可能被别处写成 200，超时可能是一个
+ * 荒谬的大数。越界一律当「没存过」处理，由 init 回落到默认值并写回。 */
+static bool brightness_valid(int percent)
+{
+    return percent >= BRIGHTNESS_MIN && percent <= BRIGHTNESS_MAX;
+}
+
+static bool dim_timeout_valid(uint32_t ms)
+{
+    return ms <= DIM_TIMEOUT_MAX_MS;
+}
+
+/* 置脏 + 记录本次改动时刻。调用方负责持锁（或走既有的无锁路径）。
+ * 每次调用都刷新时间戳：拖动过程中 tick 每 500 ms 看到脏标记但差不到
+ * 2 秒，于是继续等；松手 2 秒后才真正落盘。 */
+static void mark_dirty_locked(void)
+{
+    s_dirty           = true;
+    s_dirty_since_us  = esp_timer_get_time();
+}
+
 /* ------------------------------------------------------------ 对外接口 */
 
 esp_err_t app_settings_init(void)
@@ -91,13 +129,58 @@ esp_err_t app_settings_init(void)
         }
     }
 
+    int      bright = APP_SETTINGS_DEFAULT_BRIGHTNESS;
+    uint32_t dim_to = PARAM_DIM_TIMEOUT_MS;  /* 0 才是常亮 */
+    const bool loaded = settings_store_load(&bright, &dim_to);
+    bool needs_save = false;
+
+    if (!loaded) {
+        /* 没存过（或键缺失/类型不符）：用编译期默认值，并立刻写回一次，
+         * 保证后续开机走读取路径。写失败不影响内存值生效，置脏让 tick
+         * 在 2 秒后重试一次。 */
+        if (settings_store_save(bright, dim_to)) {
+            ESP_LOGI(TAG, "defaults written bright=%d dim=%u", bright, (unsigned)dim_to);
+            ESP_LOGI(TAG, "saved bright=%d dim=%u", bright, (unsigned)dim_to);
+        } else {
+            needs_save = true;
+        }
+    } else {
+        /* 读到过不代表可信：逐项校验，越界的回默认值，合法的保留 */
+        bool corrected = false;
+        if (!brightness_valid(bright)) {
+            ESP_LOGW(TAG, "invalid stored bright=%d, using default %d",
+                     bright, APP_SETTINGS_DEFAULT_BRIGHTNESS);
+            bright = APP_SETTINGS_DEFAULT_BRIGHTNESS;
+            corrected = true;
+        }
+        if (!dim_timeout_valid(dim_to)) {
+            ESP_LOGW(TAG, "invalid stored dim=%u, using default %u",
+                     (unsigned)dim_to, (unsigned)PARAM_DIM_TIMEOUT_MS);
+            dim_to = PARAM_DIM_TIMEOUT_MS;
+            corrected = true;
+        }
+
+        if (corrected) {
+            /* 把修正后的值写回，避免每次开机都重新判一次 */
+            if (settings_store_save(bright, dim_to)) {
+                ESP_LOGI(TAG, "saved bright=%d dim=%u", bright, (unsigned)dim_to);
+            } else {
+                needs_save = true;
+            }
+        } else {
+            ESP_LOGI(TAG, "loaded bright=%d dim=%u", bright, (unsigned)dim_to);
+        }
+    }
+
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
-    s_brightness      = APP_SETTINGS_DEFAULT_BRIGHTNESS;
-    s_dim_timeout_ms  = PARAM_DIM_TIMEOUT_MS;  /* 0 才是常亮 */
+    s_brightness      = bright;
+    s_dim_timeout_ms  = dim_to;
     s_dimmed          = false;
     s_last_inactive   = 0;
+    s_dirty           = needs_save;
+    s_dirty_since_us  = needs_save ? esp_timer_get_time() : 0;
     xSemaphoreGive(s_lock);
 
     /* 这里不调用 bsp_display_brightness_set()：main.c 的既有顺序是
@@ -116,10 +199,13 @@ void app_settings_set_brightness(int percent)
         s_brightness = value;
         /* 用户主动调亮度就视为唤醒，避免滑块和息屏状态互相打架 */
         s_dimmed = false;
+        /* 只置脏，不在这里写 NVS：滑块拖动是毫秒级调用，落盘交给 tick */
+        mark_dirty_locked();
         xSemaphoreGive(s_lock);
     } else {
         s_brightness = value;
         s_dimmed = false;
+        mark_dirty_locked();
     }
 
     /* 立即生效：滑块拖动过程中每一帧都写一次 LEDC，开销很小，
@@ -149,6 +235,7 @@ void app_settings_set_dim_timeout(uint32_t ms)
     if (s_lock != NULL &&
         xSemaphoreTake(s_lock, 0) == pdTRUE) {
         s_dim_timeout_ms = ms;
+        mark_dirty_locked();
         /* 选「常亮」时如果屏幕正暗着，应立刻恢复，而不是等下一次触摸 */
         if (ms == 0 && s_dimmed) {
             s_dimmed = false;
@@ -158,6 +245,7 @@ void app_settings_set_dim_timeout(uint32_t ms)
         xSemaphoreGive(s_lock);
     } else {
         s_dim_timeout_ms = ms;
+        mark_dirty_locked();
     }
 
     if (wake) {
@@ -195,8 +283,48 @@ bool app_settings_is_dimmed(void)
     return dimmed;
 }
 
+/* 防抖落盘。由 tick 每 500 ms 调一次：
+ *   - 拖滑块时 setter 不断刷新 s_dirty_since_us，这里永远差不到 2 秒；
+ *   - 松手后满 2 秒这一拍才真正写 NVS。
+ * 时间基准必须是 esp_timer_get_time()，lv_tick 在 OTA/日志卡顿时会被拖慢。
+ *
+ * 写 NVS 可能耗时几十毫秒，所以锁内只拷贝两个值，锁外调用 save——
+ * 绝不能让 UI 回调等在这把锁上（D08）。 */
+static void save_if_due(void)
+{
+    if (s_lock == NULL || xSemaphoreTake(s_lock, 0) != pdTRUE) {
+        return;
+    }
+
+    const int64_t  now = esp_timer_get_time();
+    const bool     due = s_dirty && (now - s_dirty_since_us) >= SAVE_DEBOUNCE_US;
+    const int      bright = s_brightness;
+    const uint32_t dim_to = s_dim_timeout_ms;
+    xSemaphoreGive(s_lock);
+
+    if (!due) {
+        return;
+    }
+
+    if (settings_store_save(bright, dim_to)) {
+        ESP_LOGI(TAG, "saved bright=%d dim=%u", bright, (unsigned)dim_to);
+        /* 写盘期间用户可能又改了值；只有两个值都没再变才清脏，
+         * 否则保留脏标记，从新的改动时刻起再等 2 秒写一次。 */
+        if (xSemaphoreTake(s_lock, 0) == pdTRUE) {
+            if (s_brightness == bright && s_dim_timeout_ms == dim_to) {
+                s_dirty = false;
+            }
+            xSemaphoreGive(s_lock);
+        }
+    }
+    /* 失败：保持脏标记，下一拍 tick 继续重试（只打 WARN，不影响内存值） */
+}
+
 void app_settings_tick(void)
 {
+    /* 落盘与显示无关：disp 还没建好时也要能把脏值写下去 */
+    save_if_due();
+
     lv_display_t *disp = lv_display_get_default();
     if (disp == NULL) {
         return;

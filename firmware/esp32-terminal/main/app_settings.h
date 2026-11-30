@@ -32,9 +32,10 @@
 #define APP_SETTINGS_SLEEP_ROTATE_MS      PARAM_SLEEP_ROTATE_MS
 
 /**
- * @brief 初始化设置模块（创建互斥量、恢复默认值）
+ * @brief 初始化设置模块（创建互斥量、从 NVS 恢复亮度 / 息屏超时）
  *
  * 必须在 app_ui_build() 之前调用，否则设置页读到的是未初始化状态。
+ * 读取成功且取值范围合法才采用；否则回落到编译期默认值并立即写回 NVS。
  * 只改软件状态，不主动点亮背光——main.c 仍然按原顺序在界面建好后再开背光。
  */
 esp_err_t app_settings_init(void);

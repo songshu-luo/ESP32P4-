@@ -15,7 +15,7 @@ if(NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/device_display.h")
 endif()
 
 idf_component_register(SRCS "main.c" "app_ui.c" "ui_page_overview.c" "ui_page_monitor.c"
-                            "ui_page_settings.c" "app_settings.c" "log_ring.c"
+                            "ui_page_settings.c" "app_settings.c" "settings_store.c" "log_ring.c"
                             "ui_page_placeholder.c" "ui_screensaver.c" "wall_sd.c" "background.c"
                             "eth_link.c" "mqtt_link.c" "device_registry.c" "device_metrics.c" "device_status.c"
                             "device_ingest.c" "device_auth.c" "http_ingest.c"
