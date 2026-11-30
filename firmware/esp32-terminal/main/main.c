@@ -36,6 +36,7 @@
 #include "device_registry.h"
 #include "device_status.h"
 #include "eth_link.h"
+#include "log_file.h"
 #include "log_ring.h"
 #include "mqtt_link.h"
 #include "ota_update.h"
@@ -128,6 +129,10 @@ void app_main(void)
 
     /* 放在解锁后，避免 init 里的 SD 挂载/解码长时间占着 LVGL 锁 */
     wall_sd_init();
+
+    /* 日志落盘：必须在 wall_sd_init() 之后（卡已经挂好），但 log_ring_init()
+     * 仍在最前（第 100 行）：先有环，再有写盘任务。 */
+    log_file_init();
 
     /* 主界面背景图：wall_sd_init() 已经把 SD 挂好，这里只读 /sdcard/bg.jpg。
      * 失败（没卡 / 没图 / 解码失败）不致命，背景层保持纯色底。 */

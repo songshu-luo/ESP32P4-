@@ -32,6 +32,7 @@
 
 #include "cJSON.h"
 
+#include "api_logs.h"
 #include "device_auth.h"
 #include "device_config.h"
 #include "device_ingest.h"
@@ -601,5 +602,9 @@ esp_err_t http_api_register(httpd_handle_t server)
     }
 
     ESP_LOGI(TAG, "registered /api/v1/ingest, /api/v1/devices, /api/v1/devices/*");
+
+    /* 批次 E：日志接口由独立模块注册，失败只记 WARN（上面 3 条已经注册好了，
+     * 不为一条诊断接口把整个 httpd 停掉）。 */
+    api_logs_register(server);
     return ESP_OK;
 }

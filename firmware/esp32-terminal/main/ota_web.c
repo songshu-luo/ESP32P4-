@@ -183,9 +183,9 @@ static void ota_web_task(void *arg)
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    /* 4 条 OTA URI + 3 条 /api/v1 下（ingest / devices / devices 通配），留 5 条余量
-     * （D01：不新起第二个服务器） */
-    config.max_uri_handlers = 12;
+    /* 4 条 OTA URI + 4 条 /api/v1 下（ingest / devices / devices 通配 / logs），
+     * 上限留到 16 条余量（D01：不新起第二个服务器） */
+    config.max_uri_handlers = 16;
     config.stack_size = 5120;
     /* PATCH /api/v1/devices/{id} 必须靠通配匹配；默认的精确匹配会把 "*" 当普通字符。
      * 其余 URI 模板不含通配符，httpd_uri_match_wildcard() 对它们等价于精确匹配。 */
