@@ -19,6 +19,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* 部分 newlib 配置不提供 statvfs；不支持时 sd_still_alive() 退回“视为存活” */
+#ifdef __has_include
+#  if __has_include(<sys/statvfs.h>)
+#    include <sys/statvfs.h>
+#    define WALL_HAVE_STATVFS 1
+#  endif
+#endif
+
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -46,6 +54,7 @@ static const char *TAG = "wall_sd";
 #define WALL_MAX_FILES      32
 #define WALL_MAX_FILE_SIZE  (1024 * 1024)   /* 1 MB，超过直接跳过 */
 #define WALL_MOUNT_RETRY_MS 5000
+#define WALL_PROBE_MS       10000          /* 已挂载后的体检间隔 */
 #define WALL_DECODE_TRIES   3
 #define WALL_TASK_STACK     4096
 #define WALL_TASK_PRIO      4
@@ -102,6 +111,9 @@ static jpeg_decoder_handle_t s_engine;
 
 /* 空目录会每 5 s 重扫一次：只有结果变化时才重复 WARN，避免串口刷屏 */
 static int         s_last_warn_count = -1;
+
+/* 掉卡 WARN 的节流时间戳，单位 ms；0 表示还没打过 */
+static int64_t     s_last_lost_warn_ms;
 
 /* ------------------------------------------------------------ 小工具 */
 
@@ -194,6 +206,35 @@ static void scan_dir(void)
                  s_files[0].name, s_files[count - 1].name);
     }
     s_last_warn_count = count;
+}
+
+/* 已挂载状态下的“卡还在不在”体检。
+ *
+ * 有壁纸列表时打开已知的第一张（真实磁盘读，拔卡后 fopen 返回 EIO）；
+ * 列表为空时退回 statvfs；两种方式都不可用时返回 true —— 宁可不判掉卡，
+ * 也不要误判把好卡卸载掉。只有 s_mounted == true 时才调用。 */
+static bool sd_still_alive(void)
+{
+    if (s_count > 0) {
+        char path[320];
+        snprintf(path, sizeof(path), WALL_DIR "/%s", s_files[0].name);
+        FILE *fp = fopen(path, "rb");
+        if (fp == NULL) {
+            return false;
+        }
+        fclose(fp);
+        return true;
+    }
+
+#ifdef WALL_HAVE_STATVFS
+    struct statvfs st;
+    if (statvfs(BSP_SD_MOUNT_POINT, &st) == 0) {
+        return true;
+    }
+    return false;
+#else
+    return true;
+#endif
 }
 
 /* 未挂载时尝试挂载并扫描；返回 true 表示列表可用 */
@@ -441,14 +482,35 @@ static void wall_sd_task(void *arg)
     (void)arg;
 
     for (;;) {
-        /* 卡不在位（或目录为空）时用 5 s 超时自己醒来重试挂载/扫描；
-         * 正常就绪后 portMAX_DELAY，只由 PRIME 事件驱动解码。
+        /* 未挂载：5 s 超时自己醒来重试挂载/扫描；已挂载且有壁纸：10 s 体检
+         * 一次卡是否还在位，拔卡后不能无限睡死（portMAX_DELAY 再也醒不来）。
          * 多等 1 个 tick，避免和 mount_and_scan 里的 5 s 限频卡在同一时刻。 */
         const TickType_t wait_ticks =
-            (s_mounted && s_count > 0) ? portMAX_DELAY
-                                       : pdMS_TO_TICKS(WALL_MOUNT_RETRY_MS) + 1;
+            (s_mounted && s_count > 0)
+                ? pdMS_TO_TICKS(WALL_PROBE_MS) + 1
+                : pdMS_TO_TICKS(WALL_MOUNT_RETRY_MS) + 1;
 
         if (xSemaphoreTake(s_prime_sem, wait_ticks) != pdTRUE) {
+            /* 超时唤醒：先给已挂载的卡做体检，掉卡就立刻失效挂载状态 */
+            if (s_mounted && !sd_still_alive()) {
+                const int64_t now_ms = esp_timer_get_time() / 1000;
+                if (s_last_lost_warn_ms == 0 ||
+                    (now_ms - s_last_lost_warn_ms) >= 60000) {
+                    s_last_lost_warn_ms = now_ms;
+                    ESP_LOGW(TAG, "sdcard lost (probe failed), will remount");
+                }
+                /* 与挂载失败路径一致：释放 BSP 的 LDO 通道，否则下次
+                 * sd_pwr_ctrl_new_on_chip_ldo() 会一直报 already in use */
+                (void)bsp_sdcard_unmount();
+                s_mounted = false;
+                s_count = 0;
+                taskENTER_CRITICAL(&s_state_mux);
+                s_avail = false;
+                taskEXIT_CRITICAL(&s_state_mux);
+                /* 清零限频，允许紧接着这一轮就重挂 */
+                s_last_mount_try_ms = 0;
+            }
+            /* 无条件按 5 s 节奏重试挂载（未挂载时 mount_and_scan 自己限频） */
             (void)mount_and_scan(false);
             continue;
         }
