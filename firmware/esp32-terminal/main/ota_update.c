@@ -36,11 +36,12 @@
 #include "app_settings.h"
 #include "app_ui.h"
 #include "ota_web.h"
+#include "net_config.h"
 
 static const char *TAG = "ota_update";
 
 /* 泰山派常驻 HTTP 服务（只读目录 /home/lckfb/esp32-ota） */
-#define OTA_MANIFEST_URL        "http://192.168.0.156:8080/version.json"
+#define OTA_MANIFEST_URL        NET_CFG_OTA_MANIFEST_URL
 #define OTA_MANIFEST_MAX_BYTES  (2048)
 #define OTA_HTTP_BUF_BYTES      (8192)
 #define OTA_TASK_STACK          (8192)

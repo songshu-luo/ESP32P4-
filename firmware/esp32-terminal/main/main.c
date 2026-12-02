@@ -41,6 +41,7 @@
 #include "mqtt_link.h"
 #include "ota_update.h"
 #include "ota_web.h"
+#include "net_config.h"
 
 static const char *TAG = "app_main";
 
@@ -50,7 +51,7 @@ static const char *TAG = "app_main";
 /* 本机时区：CST-8 = 中国标准时间 UTC+8（POSIX TZ 的符号与直觉相反，负号表示东八区） */
 #define APP_TZ              "CST-8"
 /* 局域网里的 Hub（泰山派）同时跑 chrony/ntpd，用它当首选 NTP 服务器，不依赖外网 */
-#define APP_NTP_SERVER      "192.168.0.156"
+#define APP_NTP_SERVER      NET_CFG_NTP_SERVER
 
 /**
  * 启动 SNTP 对时（非阻塞）。
