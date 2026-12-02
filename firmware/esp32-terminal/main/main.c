@@ -216,6 +216,7 @@ void app_main(void)
      * 不等待同步完成，因此不会拖慢后面的 UI 或 MQTT 启动。 */
     sntp_start();
 
+#if CONFIG_TERMINAL_MQTT_ENABLE
     /* MQTT 也自己等以太网就绪，所以这里紧接着启动即可，不会互相阻塞 */
     err = mqtt_link_start_async();
     if (err != ESP_OK) {
@@ -226,6 +227,11 @@ void app_main(void)
         mqtt_link_add_data_cb(device_ingest_on_mqtt);
         ESP_LOGI(TAG, "mqtt link starting in background, ingest hooked");
     }
+#else
+    /* 产品版（CONFIG_TERMINAL_MQTT_ENABLE=n）：纯 HTTP，不连 broker，
+     * 也就不存在重连退避刷日志的问题。 */
+    ESP_LOGI(TAG, "mqtt disabled at build time (HTTP only)");
+#endif
 
     ESP_LOGI(TAG, "S2-e multi-device ready - backlight %d%%", APP_BACKLIGHT_PERCENT);
 }

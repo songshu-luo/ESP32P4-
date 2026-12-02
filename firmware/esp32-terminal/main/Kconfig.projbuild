@@ -1,5 +1,16 @@
 menu "Terminal MQTT (S2)"
 
+    config TERMINAL_MQTT_ENABLE
+        bool "Enable MQTT link"
+        default y
+        help
+            Product builds disable this to run HTTP only. Default on keeps the
+            current development deployment unchanged (three agents, HTTP + MQTT).
+            When off, mqtt_link.c is never started and no broker connection is
+            attempted; the HTTP ingest path is unaffected.
+
+    if TERMINAL_MQTT_ENABLE
+
     config TERMINAL_MQTT_BROKER_HOST
         string "Broker mDNS hostname"
         default "squirrel-lckfb.local"
@@ -45,5 +56,7 @@ menu "Terminal MQTT (S2)"
             Comes from /etc/taishan-hub/credentials.env (ESP32_PASS) on the hub.
             Stored in sdkconfig.defaults on purpose (no NVS provisioning step yet).
             Never commit a build containing this value to a public repository.
+
+    endif
 
 endmenu

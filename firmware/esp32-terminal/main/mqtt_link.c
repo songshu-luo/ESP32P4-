@@ -37,6 +37,8 @@
 #include "eth_link.h"
 #include "sdkconfig.h"
 
+#if CONFIG_TERMINAL_MQTT_ENABLE
+
 static const char *TAG = "mqtt_link";
 
 /* ------------------------------------------------------------ 配置 */
@@ -464,3 +466,32 @@ esp_err_t mqtt_link_start_async(void)
                                 MQTT_TASK_PRIO, NULL);
     return (ok == pdPASS) ? ESP_OK : ESP_ERR_NO_MEM;
 }
+
+#else /* !CONFIG_TERMINAL_MQTT_ENABLE —— 产品版纯 HTTP，MQTT 整体不编 */
+
+/*
+ * UI 的「连接」卡和监控页仍会取状态快照，所以这里保留同签名桩函数：
+ * 恒定 IDLE + 一行说明，屏幕上看到的就是「构建时已关闭」，而不是卡在「等待 IP」。
+ */
+
+esp_err_t mqtt_link_start_async(void)
+{
+    return ESP_OK;
+}
+
+void mqtt_link_add_data_cb(mqtt_link_data_cb_t cb)
+{
+    (void)cb;
+}
+
+void mqtt_link_get_status(mqtt_link_status_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->state = MQTT_LINK_IDLE;
+    snprintf(out->detail, sizeof(out->detail), "%s", "disabled at build time");
+}
+
+#endif /* CONFIG_TERMINAL_MQTT_ENABLE */
