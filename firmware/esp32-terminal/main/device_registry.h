@@ -1,17 +1,26 @@
 /*
- * 设备索引（S2-e）
+ * 设备索引（S2-e / M1）
  *
  * 多设备后，屏幕要能同时显示泰山派、Windows 主机、云端的多份数据。
  * 这层只做一件事：把 device_id 映射成一个固定的槽位号，让指标快照
  * （device_metrics）和在线状态（device_status）能用同一个下标配对。
  *
- * 槽位在 device_registry_init() 时按 main/device_display.h 清单预填，之后不变：
+ * 槽位顺序仍然稳定：
  *   - 总览页的卡片不会因为数据到达顺序变化而跳动；
  *   - 监控页翻页用的是同一个下标，指标和状态永远指向同一台设备。
  *
- * 容量见 device_capacity.h 的 TERMINAL_MAX_DEVICES（当前 4）；协议预定设备是
- * taishan-3m / windows-main / cloud-main，
- * 留一个余量。槽位表是纯静态内存（约 4 × 64 B），不涉及堆分配。
+ * M1 起槽位表的来源分两种（device_registry_init）：
+ *   1. NVS `dev` 的 inited=1 → 以 NVS 为准（权威，空表就是空表，不回填清单）；
+ *   2. 否则 → 按 main/device_display.h 清单预填（向后兼容现网 3 台）。
+ * 管理员可以通过 device_registry_add()/remove() 增删槽位，增删后的整表由
+ * device_store 落盘（见 device_pending.c 的确认流程与 http_ingest.c 的 DELETE）。
+ *
+ * 槽位有两种状态（reg_state）：
+ *   - active ：已确认，token 有效，可以收帧；
+ *   - pending：已占槽但等待屏幕确认，token 尚未落盘，收帧返回 403。
+ *
+ * 容量见 device_capacity.h 的 TERMINAL_MAX_DEVICES（当前 4）；槽位表是纯静态
+ * 内存（4 × 约 64 B），不涉及堆分配。
  */
 
 #pragma once
@@ -27,17 +36,31 @@
 #define DEVICE_REGISTRY_ID_LEN      (32)   /*!< 协议：device_id ≤ 32 字节 */
 #define DEVICE_REGISTRY_NAME_LEN    (24)
 
+/* 设备类型编码：与 NVS `dev` 的 ty{i} 一一对应，改动需同步 device_store.c */
+#define DEVICE_REG_TYPE_WIN         (0)
+#define DEVICE_REG_TYPE_LINUX       (1)
+#define DEVICE_REG_TYPE_CLOUD       (2)
+#define DEVICE_REG_TYPE_UNKNOWN     (3)
+
+/* 槽位状态：与 NVS 无关，pending 不落盘 */
+#define DEVICE_REG_STATE_EMPTY      (0)
+#define DEVICE_REG_STATE_ACTIVE     (1)
+#define DEVICE_REG_STATE_PENDING    (2)
+
 typedef struct {
     char id[DEVICE_REGISTRY_ID_LEN];     /*!< 协议键，来自主题 */
     char name[DEVICE_REGISTRY_NAME_LEN]; /*!< 中文显示名；空串表示未知设备，UI 直接显示 id */
     bool enabled;                        /*!< 运行时启用状态（PATCH 只改这里，不写 NVS） */
     bool enabled_default;                /*!< 上电默认值，来自 device_display.h 的 enabled */
+    uint8_t type;                        /*!< DEVICE_REG_TYPE_*，NVS ty{i} */
+    uint8_t reg_state;                   /*!< DEVICE_REG_STATE_*，pending 为易失态 */
 } device_registry_entry_t;
 
 /**
  * @brief 初始化槽位表与互斥锁
  *
- * 必须在 device_metrics_init() / device_status_init() 之前调用。
+ * NVS `dev` 已 inited → 从 NVS 装载；否则按 device_display.h 预填。
+ * 必须在 device_metrics_init() / device_status_init() / device_pending_init() 之前调用。
  */
 esp_err_t device_registry_init(void);
 
@@ -50,6 +73,9 @@ esp_err_t device_registry_init(void);
  *
  * 合法性按协议 §1 校验：只允许 [a-z0-9-]，长度 1..31。
  * 校验通过才分配，所以 hub/v1/devices/a/b/metrics 这种多级主题不会被误收。
+ *
+ * M1 后新增路径**只认槽位表**：已注册（active 或 pending）的 id 能命中，
+ * 表里没有的 id 一律拒绝（DEVICE_DISPLAY_ALLOW_UNKNOWN=0 语义不变）。
  */
 int device_registry_slot(const char *id, int id_len);
 
@@ -82,5 +108,34 @@ void device_registry_get(int slot, device_registry_entry_t *out);
  */
 esp_err_t device_registry_set_enabled(int slot, bool enabled);
 
-/** 槽位是否启用；越界返回 false */
+/** 槽位是否启用；越界或空槽返回 false */
 bool device_registry_is_enabled(int slot);
+
+/* ------------------------------------------------------------ M1 管理接口 */
+
+/**
+ * @brief 返回首个空槽，没有空槽返回 -1
+ *
+ * 空槽包括「表内被 remove 出来的洞」和「表尾尚未用到的下标」。
+ */
+int device_registry_slot_free(void);
+
+/**
+ * @brief 显式占用槽位（管理员路径，不受 ALLOW_UNKNOWN 门禁）
+ *
+ * 只做数据写入，不做 token / NVS / pending 判定。槽位已被另一台设备占用时
+ * 返回 ESP_ERR_INVALID_STATE；重复写入同一 id 视为幂等更新（刷新名字/类型/状态）。
+ *
+ * @param state  DEVICE_REG_STATE_ACTIVE 或 DEVICE_REG_STATE_PENDING
+ */
+esp_err_t device_registry_add(int slot, const char *id, const char *name,
+                              uint8_t type, uint8_t state);
+
+/** 清空该槽（id/name/type/reg_state 归零，enabled 回到 true），并收缩计数 */
+esp_err_t device_registry_remove(int slot);
+
+/** pending → active（只改状态，不写 NVS；落盘由调用方负责） */
+esp_err_t device_registry_mark_active(int slot);
+
+/** 类型编码 → 对外字符串（windows / linux / cloud / unknown） */
+const char *device_registry_type_name(uint8_t type);

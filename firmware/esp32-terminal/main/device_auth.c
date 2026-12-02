@@ -190,6 +190,103 @@ static esp_err_t nvs_store_token(const char *key, const char *token)
     return err;
 }
 
+static esp_err_t nvs_erase_token(const char *key)
+{
+    if (!s_nvs_ok) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open_auth(&nvs);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_erase_key(nvs, key);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        /* 本来就没有这个 token：语义上已经达成「清空」，仍要 commit 一次
+         * 让 erase 之前的其它未提交改动落盘。 */
+        err = ESP_OK;
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs);
+    }
+    nvs_close(nvs);
+    return err;
+}
+
+/* ------------------------------------------------------------ M1 管理接口 */
+
+esp_err_t device_auth_set_device_token(int slot, const char *token_hex32)
+{
+    if (slot < 0 || slot >= AUTH_SLOTS) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!token_format_ok(token_hex32)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_nvs_ok) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* 统一按小写存，比较时也按小写，和串口写 token 的规范化保持一致 */
+    char normalized[AUTH_TOKEN_LEN + 1];
+    for (int i = 0; i < AUTH_TOKEN_LEN; i++) {
+        normalized[i] = lower_hex(token_hex32[i]);
+    }
+    normalized[AUTH_TOKEN_LEN] = '\0';
+
+    char key[8];
+    snprintf(key, sizeof(key), "d%d", slot);
+
+    const esp_err_t err = nvs_store_token(key, normalized);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "store dev%d failed: %s", slot, esp_err_to_name(err));
+        return err;
+    }
+
+    if (s_lock != NULL && xSemaphoreTake(s_lock, pdMS_TO_TICKS(200)) == pdTRUE) {
+        memcpy(s_device[slot], normalized, sizeof(s_device[slot]));
+        xSemaphoreGive(s_lock);
+    } else {
+        /* 拿不到锁时也不能丢内存态：32 字节定长数组的写不会越界，
+         * 只是与 check_device 并发时可能看到新旧交错的瞬间。 */
+        memcpy(s_device[slot], normalized, sizeof(s_device[slot]));
+    }
+    memset(normalized, 0, sizeof(normalized));
+
+    /* 只打状态，不打 token 任何片段 */
+    ESP_LOGI(TAG, "auth dev%d=set", slot);
+    return ESP_OK;
+}
+
+esp_err_t device_auth_clear_device_token(int slot)
+{
+    if (slot < 0 || slot >= AUTH_SLOTS) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_nvs_ok) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    char key[8];
+    snprintf(key, sizeof(key), "d%d", slot);
+
+    const esp_err_t err = nvs_erase_token(key);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "clear dev%d failed: %s", slot, esp_err_to_name(err));
+        return err;
+    }
+
+    if (s_lock != NULL && xSemaphoreTake(s_lock, pdMS_TO_TICKS(200)) == pdTRUE) {
+        memset(s_device[slot], 0, sizeof(s_device[slot]));
+        xSemaphoreGive(s_lock);
+    } else {
+        memset(s_device[slot], 0, sizeof(s_device[slot]));
+    }
+
+    ESP_LOGI(TAG, "auth dev%d=unset", slot);
+    return ESP_OK;
+}
+
 /* ------------------------------------------------------------ 校验 */
 
 bool device_auth_admin_ready(void)

@@ -8,6 +8,7 @@
  *   480x140 @ (16,148)   卡 C 连接：MQTT / 收包计数 / 对时
  *   480x140 @ (504,148)  卡 D 固件：版本 / 运行槽 / OTA 地址 / 更新状态
  *   976x130 @ (16,296)   卡 E 诊断日志：最近 6 条 ESP_LOG
+ *   976x48  @ (16,432)   卡 F 接入确认：新设备接入需屏幕确认（M1）
  *
  * 设计理由：
  *   - 本页是「现场排障页」，所有值都来自各模块的互斥快照，定时器里
@@ -31,6 +32,7 @@
 #include "esp_timer.h"
 
 #include "app_settings.h"
+#include "device_pending.h"
 #include "eth_link.h"
 #include "log_ring.h"
 #include "mqtt_link.h"
@@ -73,6 +75,9 @@ static lv_obj_t *s_lbl_fw_update;
 
 static lv_obj_t *s_lbl_log_count;
 static lv_obj_t *s_lbl_log_body;
+
+/* 卡 C 第 4 行：新设备接入开关（M1 D12） */
+static lv_obj_t *s_lbl_confirm;
 
 /* 日志快照缓冲：LVGL 定时器回调里用静态区，避免占 LVGL 任务栈 */
 static char s_log_buf[SETTINGS_LOG_BUF_LEN];
@@ -140,6 +145,55 @@ static void sleep_now_cb(lv_event_t *e)
 {
     (void)e;
     app_settings_sleep_now();
+}
+
+/* 「新设备接入需屏幕确认」开关：点一下切换，立即写 NVS（低频操作，不用防抖） */
+static void confirm_toggle_cb(lv_event_t *e)
+{
+    lv_obj_t *btn = lv_event_get_target(e);
+    const bool next = !device_pending_require_confirm();
+    (void)device_pending_set_require_confirm(next);
+    lv_label_set_text(s_lbl_confirm, next ? "需屏幕确认（开）" : "自动接入（关）");
+    lv_obj_set_style_border_color(btn, next ? COLOR_OK : COLOR_MUTED, 0);
+}
+
+/**
+ * 卡 F：新设备接入开关（M1 D12，默认「需屏幕确认」）
+ *
+ * 页面 4 张 480x140 卡 + 976x130 日志卡已经占满 y=0..426，只剩底部 62 px，
+ * 所以单独做一张 976x48 的窄条卡，不动其它卡的布局。
+ */
+static void build_confirm_card(lv_obj_t *parent)
+{
+    lv_obj_t *card = ui_card(parent, 976, 48);
+    lv_obj_set_pos(card, 16, 432);
+    lv_obj_set_style_pad_all(card, 8, 0);
+
+    lv_obj_t *cap = ui_label(card, &lv_font_cjk_16, COLOR_TEXT, "接入确认");
+    lv_obj_align(cap, LV_ALIGN_LEFT_MID, 0, 0);
+
+    lv_obj_t *btn = lv_button_create(card);
+    lv_obj_align(btn, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_set_size(btn, 260, 32);
+    lv_obj_set_style_radius(btn, 8, 0);
+    lv_obj_set_style_bg_color(btn, COLOR_BAR, 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(btn, 1, 0);
+    /* 开 = 绿色描边，关 = 灰色：颜色本身就是状态，不用额外图例 */
+    lv_obj_set_style_border_color(btn, device_pending_require_confirm()
+                                       ? COLOR_OK : COLOR_MUTED, 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_set_style_outline_width(btn, 0, 0);
+    lv_obj_set_style_pad_all(btn, 0, 0);
+
+    s_lbl_confirm = ui_label(btn, &lv_font_cjk_16, COLOR_TEXT,
+                             device_pending_require_confirm()
+                                 ? "需屏幕确认（开）"
+                                 : "自动接入（关）");
+    lv_obj_center(s_lbl_confirm);
+    lv_obj_set_clickable(s_lbl_confirm, false);
+
+    lv_obj_add_event_cb(btn, confirm_toggle_cb, LV_EVENT_CLICKED, NULL);
 }
 
 /* ---------------------------------------------------------------- 卡 A：显示 */
@@ -511,6 +565,7 @@ void ui_page_settings_build(lv_obj_t *page)
     build_connect_card(page);
     build_firmware_card(page);
     build_log_card(page);
+    build_confirm_card(page);
 
     lv_timer_create(settings_poll_cb, SETTINGS_POLL_PERIOD_MS, NULL);
 

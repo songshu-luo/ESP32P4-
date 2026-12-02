@@ -250,16 +250,19 @@ static void monitor_poll_cb(lv_timer_t *timer);
  */
 static void switch_device(int step)
 {
-    const int count = device_registry_count();
-    if (count <= 0) {
-        s_mon_slot = 0;
-        return;
+    const int max_slot = DEVICE_REGISTRY_MAX_DEVICES;
+    /* 槽位表可能有空洞（M1 DELETE 过），按「下一个非空槽」循环，
+     * 不直接把 (slot + 1) % count 当结论。 */
+    for (int i = 1; i <= max_slot; i++) {
+        const int next = ((s_mon_slot + step * i) % max_slot + max_slot) % max_slot;
+        device_registry_entry_t entry;
+        device_registry_get(next, &entry);
+        if (entry.id[0] != '\0') {
+            s_mon_slot = next;
+            return;
+        }
     }
-    /* 循环切换：最后一台再点 ▶ 回到第一台 */
-    s_mon_slot = (s_mon_slot + step) % count;
-    if (s_mon_slot < 0) {
-        s_mon_slot += count;
-    }
+    s_mon_slot = 0;   /* 一台设备都没有 */
 }
 
 static void btn_prev_cb(lv_event_t *e)
@@ -696,17 +699,25 @@ static void build_disk_card(lv_obj_t *page)
 /** 该槽位当前应该显示哪台设备。槽位越界时填空 id（UI 显示「无设备」） */
 static bool current_device(device_registry_entry_t *entry)
 {
-    const int count = device_registry_count();
-    if (count == 0) {
-        memset(entry, 0, sizeof(*entry));
-        return false;
-    }
-    /* s_mon_slot 是按钮改的自由值，设备数变化后可能越界，取模兜底 */
-    if (s_mon_slot < 0 || s_mon_slot >= count) {
+    /* s_mon_slot 是按钮改的自由值，DELETE 后可能落到空槽：
+     * 往小找最近的非空槽，找不到再从 0 往上找一台。 */
+    if (s_mon_slot < 0 || s_mon_slot >= DEVICE_REGISTRY_MAX_DEVICES) {
         s_mon_slot = 0;
     }
     device_registry_get(s_mon_slot, entry);
-    return entry->id[0] != '\0';
+    if (entry->id[0] != '\0') {
+        return true;
+    }
+
+    for (int slot = 0; slot < DEVICE_REGISTRY_MAX_DEVICES; slot++) {
+        device_registry_get(slot, entry);
+        if (entry->id[0] != '\0') {
+            s_mon_slot = slot;
+            return true;
+        }
+    }
+    memset(entry, 0, sizeof(*entry));
+    return false;
 }
 
 static void apply_header(const device_registry_entry_t *entry,
@@ -725,6 +736,10 @@ static void apply_header(const device_registry_entry_t *entry,
     if (!entry->id[0]) {
         text  = "未接入设备";
         color = COLOR_MUTED;
+    } else if (entry->reg_state == DEVICE_REG_STATE_PENDING) {
+        /* M1：等屏确认的设备没有帧，别显示成「等待数据」让人以为网络不通 */
+        text  = "待确认";
+        color = COLOR_WARN;
     } else if (st->ever_received && st->state == DEVICE_STATUS_OFFLINE) {
         text  = "设备离线";
         color = COLOR_ERR;

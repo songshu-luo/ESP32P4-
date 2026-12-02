@@ -612,6 +612,20 @@ void device_metrics_get(int slot, device_metrics_t *out)
     xSemaphoreGive(s_lock);
 }
 
+void device_metrics_clear(int slot)
+{
+    if (!s_initialized || slot < 0 || slot >= DEVICE_REGISTRY_MAX_DEVICES ||
+        s_lock == NULL) {
+        return;
+    }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return;
+    }
+    memset(&s_snapshot[slot], 0, sizeof(s_snapshot[slot]));
+    s_last_arrival_us[slot] = 0;
+    xSemaphoreGive(s_lock);
+}
+
 esp_err_t device_metrics_init(void)
 {
     if (s_lock == NULL) {

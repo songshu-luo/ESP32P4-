@@ -56,3 +56,25 @@ bool device_auth_check_device(int slot, const char *token);
 
 /** 单独启动串口任务（device_auth_init 内部会调用；重复调用是幂等的） */
 esp_err_t device_auth_serial_start(void);
+
+/* ------------------------------------------------------------ M1 管理接口 */
+
+/**
+ * @brief 写入某槽位的 device token（M1：屏幕确认后由 device_pending 调用）
+ *
+ * 规范化：转小写、必须是 32 个十六进制字符。写入 `d{slot}` 并 commit，
+ * 成功后同步更新内存里的 s_device[slot]。
+ *
+ * @return slot 越界 / 格式非法返回 ESP_ERR_INVALID_ARG；NVS 未就绪返回
+ *         ESP_ERR_INVALID_STATE；其余返回 NVS 的错误码
+ *
+ * token 永不打印：日志只有 "auth dev{n}=set"。
+ */
+esp_err_t device_auth_set_device_token(int slot, const char *token_hex32);
+
+/**
+ * @brief 清除某槽位的 device token（M1：拒绝 / 超时 / DELETE 时调用）
+ *
+ * erase `d{slot}` 并 commit，内存同步清零。槽位本来就没有 token 也算成功。
+ */
+esp_err_t device_auth_clear_device_token(int slot);

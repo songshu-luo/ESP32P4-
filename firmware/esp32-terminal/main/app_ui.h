@@ -26,6 +26,16 @@ uint32_t app_ui_frame_count(void);
 void app_ui_background_refresh(void);
 
 /*
+ * 新设备确认弹窗（M1）
+ *
+ * [允许]/[拒绝] 由弹窗自己的按钮回调驱动：允许 → device_pending_confirm()
+ * 并落盘，拒绝 → device_pending_reject() 并释放槽位。两个函数都自行加/解
+ * LVGL 锁，可以在任意任务里调用（app_ui_device_prompt_show 由 UI 定时器调）。
+ */
+void app_ui_device_prompt_show(const char *id, const char *type_str);
+void app_ui_device_prompt_hide(void);
+
+/*
  * OTA 期间视觉冻结遮罩（升级进度）
  *
  * 只做「视觉覆盖」，不暂停、不删除任何 lv_timer：status_poll_cb 的帧计数

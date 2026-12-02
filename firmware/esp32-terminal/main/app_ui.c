@@ -28,9 +28,13 @@
 #include "app_params.h"
 
 #include <stdio.h>
+#include <string.h>
+
+#include "esp_timer.h"
 
 #include "app_settings.h"
 #include "background.h"
+#include "device_pending.h"
 #include "device_registry.h"
 #include "device_status.h"
 #include "mqtt_link.h"
@@ -258,6 +262,158 @@ lv_obj_t *ui_label(lv_obj_t *parent, const lv_font_t *font,
     lv_obj_set_style_text_font(label, font, 0);
     lv_obj_set_style_text_color(label, color, 0);
     return label;
+}
+
+/* ---------------------------------------------------------------- 新设备确认弹窗 */
+
+/* 弹窗对象（懒创建、复用）。卡片居中，语义与 OTA 遮罩一致：
+ * 全屏半透明底吸收触摸，避免误触底下的页面控件。 */
+static lv_obj_t *s_prompt_overlay = NULL;
+static lv_obj_t *s_prompt_text = NULL;
+
+/* 屏上正在显示的是哪个 pending 的 id：用于「从有到无」时判断要不要隐藏，
+ * 也防止轮询每 500 ms 重复重绘同一句文案。 */
+static char s_prompt_shown_id[DEVICE_REGISTRY_ID_LEN];
+
+/** 弹窗按钮：允许 / 拒绝 */
+static void prompt_allow_cb(lv_event_t *e)
+{
+    (void)e;
+    /* 先隐藏再落盘：写 NVS 要几十毫秒，不能让按钮看起来「按了没反应」 */
+    if (s_prompt_overlay != NULL) {
+        lv_obj_set_hidden(s_prompt_overlay, true);
+    }
+    s_prompt_shown_id[0] = '\0';
+
+    const esp_err_t err = device_pending_confirm();
+    if (err != ESP_OK) {
+        /* confirm 内部已回滚成 reject；这里只留日志，屏上不弹第二次 */
+        ESP_LOGW("app_ui", "device confirm failed: %s", esp_err_to_name(err));
+    }
+}
+
+static void prompt_deny_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_prompt_overlay != NULL) {
+        lv_obj_set_hidden(s_prompt_overlay, true);
+    }
+    s_prompt_shown_id[0] = '\0';
+    device_pending_reject();
+}
+
+/**
+ * 懒创建确认弹窗。
+ *
+ * 用 lv_layer_top() 而不是 scr：屏保（ui_screensaver）也在 top 层，但它只在
+ * 息屏时显示；弹窗创建在它之后、每次 show 都 move_foreground，所以息屏-
+ * 唤醒后仍然盖在最上面。遮罩只盖视觉，不动任何 lv_timer。
+ */
+static void prompt_create(void)
+{
+    lv_obj_t *layer = lv_layer_top();
+
+    s_prompt_overlay = lv_obj_create(layer);
+    lv_obj_remove_style_all(s_prompt_overlay);
+    lv_obj_set_pos(s_prompt_overlay, 0, 0);
+    lv_obj_set_size(s_prompt_overlay, lv_pct(100), lv_pct(100));
+    lv_obj_set_style_bg_color(s_prompt_overlay, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_prompt_overlay, LV_OPA_60, 0);
+    lv_obj_set_style_radius(s_prompt_overlay, 0, 0);
+    lv_obj_set_style_border_width(s_prompt_overlay, 0, 0);
+    lv_obj_set_style_pad_all(s_prompt_overlay, 0, 0);
+    lv_obj_set_scrollable(s_prompt_overlay, false);
+    /* 吸收触摸：遮罩下面的页面控件一个都不能被误触 */
+    lv_obj_add_flag(s_prompt_overlay, LV_OBJ_FLAG_CLICKABLE);
+
+    /* 卡片不登记进 s_cards：那张表是给页面滚动时统一改不透明度的，
+     * 弹窗是顶层对象，被 app_ui_build 删除后不能留下悬空指针。 */
+    const int card_cnt_before = s_card_cnt;
+    lv_obj_t *card = ui_card(s_prompt_overlay, 640, 260);
+    s_card_cnt = card_cnt_before;
+    lv_obj_center(card);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+
+    lv_obj_t *title = ui_label(card, &lv_font_cjk_20, COLOR_WARN, "新设备接入");
+    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, 0);
+
+    s_prompt_text = ui_label(card, &lv_font_cjk_20, COLOR_TEXT, "");
+    lv_obj_set_pos(s_prompt_text, 0, 48);
+    lv_obj_set_size(s_prompt_text, 608, 72);
+    lv_label_set_long_mode(s_prompt_text, LV_LABEL_LONG_WRAP);
+
+    lv_obj_t *hint = ui_label(card, &lv_font_cjk_16, COLOR_MUTED,
+                              "60 秒内不操作将自动拒绝");
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+
+    lv_obj_t *btn_deny = lv_button_create(card);
+    lv_obj_align(btn_deny, LV_ALIGN_BOTTOM_RIGHT, -160, 0);
+    lv_obj_set_size(btn_deny, 140, 48);
+    lv_obj_set_style_radius(btn_deny, 10, 0);
+    lv_obj_set_style_bg_color(btn_deny, COLOR_CARD, 0);
+    lv_obj_set_style_border_width(btn_deny, 1, 0);
+    lv_obj_set_style_border_color(btn_deny, COLOR_MUTED, 0);
+    lv_obj_t *lbl_deny = ui_label(btn_deny, &lv_font_cjk_20, COLOR_TEXT, "拒绝");
+    lv_obj_center(lbl_deny);
+    lv_obj_set_clickable(lbl_deny, false);
+    lv_obj_add_event_cb(btn_deny, prompt_deny_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *btn_allow = lv_button_create(card);
+    lv_obj_align(btn_allow, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
+    lv_obj_set_size(btn_allow, 140, 48);
+    lv_obj_set_style_radius(btn_allow, 10, 0);
+    lv_obj_set_style_bg_color(btn_allow, COLOR_ACCENT, 0);
+    lv_obj_t *lbl_allow = ui_label(btn_allow, &lv_font_cjk_20, COLOR_BG, "允许");
+    lv_obj_center(lbl_allow);
+    lv_obj_set_clickable(lbl_allow, false);
+    lv_obj_add_event_cb(btn_allow, prompt_allow_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_set_hidden(s_prompt_overlay, true);
+}
+
+void app_ui_device_prompt_show(const char *id, const char *type_str)
+{
+    if (id == NULL || id[0] == '\0') {
+        return;
+    }
+    if (!bsp_display_lock(0)) {
+        return;
+    }
+
+    if (s_prompt_overlay == NULL) {
+        prompt_create();
+    }
+    if (s_prompt_overlay == NULL || s_prompt_text == NULL) {
+        bsp_display_unlock();
+        return;
+    }
+
+    /* 同一台设备已经在屏上：不重绘，避免每 500 ms 闪一下 */
+    if (strcmp(s_prompt_shown_id, id) != 0 ||
+        lv_obj_is_hidden(s_prompt_overlay)) {
+        const char *type_cn = (type_str != NULL && strcmp(type_str, "linux") == 0)
+                                  ? "linux" : "windows";
+        lv_label_set_text_fmt(s_prompt_text, "新增 %s（%s），允许接入？",
+                              id, type_cn);
+        snprintf(s_prompt_shown_id, sizeof(s_prompt_shown_id), "%s", id);
+    }
+
+    lv_obj_set_hidden(s_prompt_overlay, false);
+    lv_obj_move_foreground(s_prompt_overlay);
+
+    bsp_display_unlock();
+}
+
+void app_ui_device_prompt_hide(void)
+{
+    if (!bsp_display_lock(0)) {
+        return;
+    }
+    if (s_prompt_overlay != NULL) {
+        lv_obj_set_hidden(s_prompt_overlay, true);
+    }
+    s_prompt_shown_id[0] = '\0';
+    bsp_display_unlock();
 }
 
 /* ---------------------------------------------------------------- OTA 视觉冻结遮罩 */
@@ -593,15 +749,24 @@ static void status_poll_cb(lv_timer_t *timer)
     mqtt_link_status_t link;
     mqtt_link_get_status(&link);
 
-    const int count = device_registry_count();
-
+    /* M1：槽位表可能有空洞（DELETE 过），只统计 id 非空的槽；
+     * 也不把 pending（还没确认、没有帧）的设备算进「未知」，否则屏上会
+     * 在等待确认期间显示「N 台过期」。 */
+    int count = 0;
     int online = 0;
     int offline = 0;
     int expired = 0;
     int unknown = 0;
     bool clock_untrusted = false;
 
-    for (int slot = 0; slot < count; slot++) {
+    for (int slot = 0; slot < DEVICE_REGISTRY_MAX_DEVICES; slot++) {
+        device_registry_entry_t entry;
+        device_registry_get(slot, &entry);
+        if (entry.id[0] == '\0' || entry.reg_state == DEVICE_REG_STATE_PENDING) {
+            continue;
+        }
+        count++;
+
         device_status_t s;
         device_status_get(slot, &s);
         if (!s.ever_received) {
@@ -658,6 +823,32 @@ static void status_poll_cb(lv_timer_t *timer)
         lv_obj_remove_flag(s_ctx.lbl_clock_warn, LV_OBJ_FLAG_HIDDEN);
     } else {
         lv_obj_add_flag(s_ctx.lbl_clock_warn, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    /* M1：新设备待确认流程的驱动（D11）。
+     *
+     * 两件事都在 UI 定时器里做：
+     *   1. 超时判定：device_pending_tick() 到点会 reject 并释放槽位；
+     *   2. 弹窗跟随 pending 状态：从无到有 → show，从有到无 → hide。
+     * 时间基准是 esp_timer（不是 lv_tick），所以 OTA/日志卡顿不会延长 60 s。 */
+    const int64_t now_ms = esp_timer_get_time() / 1000;
+    (void)device_pending_tick(now_ms);
+
+    const int pending_slot = device_pending_slot();
+    if (pending_slot >= 0) {
+        char id[DEVICE_REGISTRY_ID_LEN];
+        char type_str[16];
+        if (device_pending_get(id, sizeof(id), type_str, sizeof(type_str))) {
+            /* 息屏时弹窗只有 3% 背光，现场根本看不见，60 秒一到就自动拒绝。
+             * 有待确认设备先把屏点亮（幂等）；这不是新增交互，只是让
+             * 「必须在屏上点一下」这件事真的可做。 */
+            if (app_settings_is_dimmed()) {
+                app_settings_wake_now();
+            }
+            app_ui_device_prompt_show(id, type_str);
+        }
+    } else if (s_prompt_shown_id[0] != '\0') {
+        app_ui_device_prompt_hide();
     }
 
     /* 息屏 / 唤醒统一在这里驱动：LVGL 定时器已经在跑，不需要再建一个。
@@ -737,6 +928,13 @@ void app_ui_build(lv_display_t *disp)
     s_ota_overlay = NULL;
     s_ota_bar = NULL;
     s_ota_pct = NULL;
+    /* 弹窗建在 lv_layer_top() 上，lv_obj_clean(scr) 不会删它，必须手动删 */
+    if (s_prompt_overlay != NULL) {
+        lv_obj_delete(s_prompt_overlay);
+    }
+    s_prompt_overlay = NULL;
+    s_prompt_text = NULL;
+    s_prompt_shown_id[0] = '\0';
     s_ota_last_pct = -1;
     s_ota_last_ms = 0;
     lv_obj_set_style_bg_color(scr, COLOR_BG, 0);

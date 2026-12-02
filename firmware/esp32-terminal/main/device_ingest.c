@@ -173,6 +173,15 @@ void device_ingest_on_mqtt(const char *topic, int topic_len,
         return;
     }
 
+    /* M1：pending 槽位还没确认，帧一律丢弃（与 HTTP 的 403 pending 同语义），
+     * 否则设备不点[允许]就能通过 MQTT 直接上线。 */
+    device_registry_entry_t entry;
+    device_registry_get(slot, &entry);
+    if (entry.reg_state == DEVICE_REG_STATE_PENDING) {
+        ESP_LOGD(TAG, "slot %d pending, mqtt frame dropped", slot);
+        return;
+    }
+
     if (data_len > INGEST_MAX_BODY) {
         ESP_LOGW(TAG, "mqtt payload %d > %d, dropped", data_len, INGEST_MAX_BODY);
         return;
@@ -306,6 +315,16 @@ int device_ingest_accept_http(const char *json, size_t len)
     if (!device_registry_is_enabled(slot)) {
         rc = INGEST_RC_DISABLED;
         goto done;
+    }
+    /* M1：handler 已经拦过 pending，这里再判一次，覆盖「解析 body 期间
+     * 刚好被确认/删除」的竞态。 */
+    {
+        device_registry_entry_t entry;
+        device_registry_get(slot, &entry);
+        if (entry.reg_state == DEVICE_REG_STATE_PENDING) {
+            rc = INGEST_RC_PENDING;
+            goto done;
+        }
     }
 
     const char *boot_id = NULL;
@@ -442,6 +461,18 @@ void device_ingest_get_meta(int slot, ingest_meta_t *out)
     out->last_frame_age_ms = (m->last_frame_us > 0)
         ? (uint32_t)((esp_timer_get_time() - m->last_frame_us) / 1000)
         : 2147483647u;
+    xSemaphoreGive(s_meta_lock);
+}
+
+void device_ingest_clear_meta(int slot)
+{
+    if (s_meta_lock == NULL || slot < 0 || slot >= DEVICE_REGISTRY_MAX_DEVICES) {
+        return;
+    }
+    if (xSemaphoreTake(s_meta_lock, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return;
+    }
+    memset(&s_meta[slot], 0, sizeof(s_meta[slot]));
     xSemaphoreGive(s_meta_lock);
 }
 

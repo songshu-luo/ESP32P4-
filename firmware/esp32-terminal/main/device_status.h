@@ -156,3 +156,11 @@ void device_status_on_disable(int slot, bool disabled);
  * @param slot  device_registry 分配的槽位号；越界时返回全零（UNKNOWN）
  */
 void device_status_get(int slot, device_status_t *out);
+
+/**
+ * @brief 清空某个槽位的状态快照与到达时刻（M1 槽位复用，R4）
+ *
+ * DELETE /api/v1/devices/{id} 之后必须调用：否则新设备会继承旧设备的
+ * link_state / 到达时刻，一注册就显示「在线」或「过期」。
+ */
+void device_status_clear(int slot);

@@ -283,3 +283,11 @@ void device_metrics_commit(int slot, const device_metrics_t *next);
  * @param slot  device_registry 分配的槽位号；越界时返回全零（valid=false）
  */
 void device_metrics_get(int slot, device_metrics_t *out);
+
+/**
+ * @brief 清空某个槽位的快照与到达时刻（M1 槽位复用，R4）
+ *
+ * DELETE /api/v1/devices/{id} 之后必须调用：否则新设备会继承旧设备的
+ * frame_count / age，被误判成「刚更新过」。
+ */
+void device_metrics_clear(int slot);

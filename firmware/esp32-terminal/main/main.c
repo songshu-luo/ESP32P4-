@@ -33,6 +33,7 @@
 #include "device_auth.h"
 #include "device_ingest.h"
 #include "device_metrics.h"
+#include "device_pending.h"
 #include "device_registry.h"
 #include "device_status.h"
 #include "eth_link.h"
@@ -172,6 +173,12 @@ void app_main(void)
     esp_err_t reg_err = device_registry_init();
     if (reg_err != ESP_OK) {
         ESP_LOGE(TAG, "device registry init failed: %s", esp_err_to_name(reg_err));
+    }
+    /* M1：pending 只有内存态，但在 httpd 起来之前建好互斥量，
+     * 保证第一个 POST /api/v1/devices 不会撞上未初始化的状态。 */
+    esp_err_t pend_err = device_pending_init();
+    if (pend_err != ESP_OK) {
+        ESP_LOGE(TAG, "device pending init failed: %s", esp_err_to_name(pend_err));
     }
     esp_err_t met_err = device_metrics_init();
     if (met_err != ESP_OK) {

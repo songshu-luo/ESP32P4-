@@ -2,7 +2,8 @@
  * HTTP 数据接入（批次 B）
  *
  * 复用 ota_web.c 里那一个 httpd 实例（D01），在它注册完自带 4 条 URI 之后
- * 由 http_api_register() 再注册 3 条。三个 handler 都跑在 httpd 自己的任务里，
+ * 由 http_api_register() 再注册 5 条（M1 新增 POST /api/v1/devices 与
+ * DELETE /api/v1/devices/{id}）。handler 都跑在 httpd 自己的任务里，
  * 所以本文件里的限流计数用普通 static 即可（不加锁）。
  *
  * POST /api/v1/ingest 的执行顺序（R1，不可交换）：
@@ -37,6 +38,7 @@
 #include "device_config.h"
 #include "device_ingest.h"
 #include "device_metrics.h"
+#include "device_pending.h"
 #include "device_registry.h"
 #include "device_status.h"
 
@@ -55,6 +57,9 @@ static const char *TAG = "http_api";
 #define RATE_WINDOW_US          (1000000LL)
 
 #define DEVICES_PREFIX          "/api/v1/devices/"
+
+/* POST /api/v1/devices 的 name 上限：与槽位表字段一致（23 字节 + NUL） */
+#define DEVICE_NAME_MAX         (DEVICE_REGISTRY_NAME_LEN - 1)
 
 /* 数据源：本期恒 AGENT（RELAY 也按 agent 输出），DIRECT 输出 direct。
  * 允许编译期覆盖，但默认值即本期行为。 */
@@ -248,7 +253,11 @@ static esp_err_t ingest_handler(httpd_req_t *req)
             break;
         }
     }
-    if (!any_device_token) {
+    /* 例外：有 pending 在等屏确认时不能在这里 503——那台设备此时**本来**
+     * 就还没有 token，直接 503 no_token 会让验收第 2 条拿不到 403 pending。
+     * 放行只是继续往下走，pending 槽位仍会被下面的 D09 分支挡成 403，
+     * 其它没有 token 的槽位照样 503，不存在 fail-open。 */
+    if (!any_device_token && !device_pending_active()) {
         return send_error(req, "503 Service Unavailable", "no_token");
     }
 
@@ -296,6 +305,16 @@ static esp_err_t ingest_handler(httpd_req_t *req)
      * 31 字节上限 + NUL，正好放栈上。 */
     char device_id[DEVICE_REGISTRY_ID_LEN];
     snprintf(device_id, sizeof(device_id), "%s", id_item->valuestring);
+
+    /* M1 D09：槽位命中但仍在等屏确认 → 403 pending。
+     * 必须在 token 校验之前：pending 槽位还没有 token，先走 503 no_token
+     * 会让设备端以为是配置问题，而不是「等人点允许」。 */
+    device_registry_entry_t entry;
+    device_registry_get(slot, &entry);
+    if (entry.reg_state == DEVICE_REG_STATE_PENDING) {
+        cJSON_Delete(root);
+        return send_error(req, "403 Forbidden", "pending");
+    }
 
     /* 5. 设备 token 校验（这一步才计失败次数） */
     if (!device_auth_device_ready(slot)) {
@@ -363,6 +382,9 @@ static esp_err_t ingest_handler(httpd_req_t *req)
     case INGEST_RC_DISABLED:
         cJSON_Delete(resp);
         return send_error(req, "403 Forbidden", "disabled");
+    case INGEST_RC_PENDING:
+        cJSON_Delete(resp);
+        return send_error(req, "403 Forbidden", "pending");
     case INGEST_RC_NOT_READY:
         cJSON_Delete(resp);
         return send_error(req, "503 Service Unavailable", "not_ready");
@@ -395,13 +417,25 @@ static void add_device(cJSON *devices, int slot)
         return;
     }
 
+    const bool pending = (entry.reg_state == DEVICE_REG_STATE_PENDING);
+
     cJSON_AddStringToObject(dev, "id", entry.id);
     cJSON_AddStringToObject(dev, "name", entry.name);
     cJSON_AddBoolToObject(dev, "enabled",
                           device_registry_is_enabled(slot));
     cJSON_AddStringToObject(dev, "source", source_name());
-    cJSON_AddStringToObject(dev, "state", link_state_name(st.link_state));
+
+    /* D08：pending 设备还没有帧，state 直接给 pending；active 仍按五态输出，
+     * 语义一个字节都不改。 */
+    cJSON_AddStringToObject(dev, "state",
+                            pending ? "pending" : link_state_name(st.link_state));
     cJSON_AddStringToObject(dev, "freshness", freshness_name(&st));
+
+    /* D08 新增字段：类型 + 注册状态 */
+    cJSON_AddStringToObject(dev, "type",
+                            device_registry_type_name(entry.type));
+    cJSON_AddStringToObject(dev, "reg_state",
+                            pending ? "pending" : "active");
 
     /* 未收到帧时 age 给 32 位有符号上限（不用 4294967295） */
     const int age_ms = st.ever_received ? (int)st.age_ms : 2147483647;
@@ -446,8 +480,13 @@ static esp_err_t devices_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "http_port", 80);
     cJSON_AddItemToObject(root, "devices", devices);
 
-    const int count = device_registry_count();
-    for (int slot = 0; slot < count && slot < DEVICE_REGISTRY_MAX_DEVICES; slot++) {
+    /* 按槽位顺序输出；M1 的 DELETE 会在表中间留洞，空槽不输出。 */
+    for (int slot = 0; slot < DEVICE_REGISTRY_MAX_DEVICES; slot++) {
+        device_registry_entry_t entry;
+        device_registry_get(slot, &entry);
+        if (entry.id[0] == '\0') {
+            continue;
+        }
         add_device(devices, slot);
     }
 
@@ -478,9 +517,24 @@ static esp_err_t devices_patch_handler(httpd_req_t *req)
     }
     const char *id = req->uri + prefix_len;
     const int id_len = (int)(uri_len - prefix_len);
+    /* 长度先卡死：device_registry_slot() 自己也会判，这里提前回 404，
+     * 避免超长 id 传到下层白做一次查找。 */
+    if (id_len <= 0 || id_len >= DEVICE_REGISTRY_ID_LEN) {
+        return send_error(req, "404 Not Found", "unknown_device");
+    }
     const int slot = device_registry_slot(id, id_len);
     if (slot < 0) {
         return send_error(req, "404 Not Found", "unknown_device");
+    }
+
+    /* M1：待确认的槽位不允许启停。它还没有 token，改 enabled 没有意义，
+     * 也会让「60 s 超时作废」的语义变含糊。 */
+    {
+        device_registry_entry_t entry;
+        device_registry_get(slot, &entry);
+        if (entry.reg_state == DEVICE_REG_STATE_PENDING) {
+            return send_error(req, "403 Forbidden", "pending");
+        }
     }
 
     /* body 只认 {"enabled": true|false}，其余字段出现即 400 bad_body */
@@ -529,6 +583,352 @@ static esp_err_t devices_patch_handler(httpd_req_t *req)
     cJSON_AddBoolToObject(resp, "ok", true);
     cJSON_AddStringToObject(resp, "id", entry.id);
     cJSON_AddBoolToObject(resp, "enabled", enabled);
+    return send_json(req, "200 OK", resp);
+}
+
+/* ------------------------------------------------------------ 新增设备（M1） */
+
+/**
+ * 管理员鉴权：与 devices_handler / PATCH 完全一致的两步。
+ *
+ * @return ESP_OK 通过；否则已经写好回包，handler 直接 return 它的返回值
+ */
+static esp_err_t require_admin(httpd_req_t *req)
+{
+    if (!device_auth_admin_ready()) {
+        (void)send_error(req, "503 Service Unavailable", "no_token");
+        return ESP_ERR_INVALID_STATE;
+    }
+    char auth_buf[80];
+    char *token = NULL;
+    if (!get_bearer_token(req, auth_buf, sizeof(auth_buf), &token) ||
+        !device_auth_check_admin(token)) {
+        (void)send_error(req, "401 Unauthorized", "invalid_token");
+        return ESP_ERR_INVALID_STATE;
+    }
+    return ESP_OK;
+}
+
+/**
+ * 解析 MAC：6 段、':' 或 '-' 分隔、大小写不敏感。
+ *
+ * @param out  成功时写入 6 字节
+ * @return 格式非法返回 false
+ *
+ * 只接受两种固定写法（"aa:bb:cc:dd:ee:ff" / "aa-bb-..."），不做单段简写：
+ * APP 侧格式是确定的，放宽只会让「看起来合法但取不到后 3 字节」的输入溜进来。
+ */
+static bool parse_mac(const char *text, uint8_t out[6])
+{
+    if (text == NULL) {
+        return false;
+    }
+    const size_t len = strlen(text);
+    if (len != 17) {
+        return false;
+    }
+    const char sep = text[2];
+    if (sep != ':' && sep != '-') {
+        return false;
+    }
+
+    for (int i = 0; i < 6; i++) {
+        const char hi = text[i * 3];
+        const char lo = text[i * 3 + 1];
+        if (i < 5 && text[i * 3 + 2] != sep) {
+            return false;
+        }
+        uint8_t v = 0;
+        for (int k = 0; k < 2; k++) {
+            const char c = (k == 0) ? hi : lo;
+            uint8_t nibble;
+            if (c >= '0' && c <= '9') {
+                nibble = (uint8_t)(c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+                nibble = (uint8_t)(c - 'a' + 10);
+            } else if (c >= 'A' && c <= 'F') {
+                nibble = (uint8_t)(c - 'A' + 10);
+            } else {
+                return false;
+            }
+            v = (uint8_t)((v << 4) | nibble);
+        }
+        out[i] = v;
+    }
+    return true;
+}
+
+/** 类型字符串 → 编码与 id 前缀；只收 windows / linux（D06 锁定） */
+static bool parse_type(const char *text, uint8_t *type, const char **prefix)
+{
+    if (text == NULL) {
+        return false;
+    }
+    if (strcmp(text, "windows") == 0) {
+        *type = DEVICE_REG_TYPE_WIN;
+        *prefix = "win";
+        return true;
+    }
+    if (strcmp(text, "linux") == 0) {
+        *type = DEVICE_REG_TYPE_LINUX;
+        *prefix = "linux";
+        return true;
+    }
+    return false;
+}
+
+/**
+ * POST /api/v1/devices
+ *
+ * body：{"mac":"aa:bb:cc:dd:ee:ff","name":"工位机-1","type":"windows"}
+ *
+ * 分支见 M1 D06：
+ *   - id 存在且 active  → 200，不回 token
+ *   - id 存在且 pending → 续期，回原 token
+ *   - id 不存在且有槽   → 占槽 + pending；关闭屏确认时直接落盘
+ *   - 无空槽            → 409 slots_full
+ */
+static esp_err_t devices_create_handler(httpd_req_t *req)
+{
+    if (require_admin(req) != ESP_OK) {
+        return ESP_OK;   /* require_admin 已经发过错误回包，这里只回报「已处理」 */
+    }
+
+    if (req->content_len == 0 || req->content_len > INGEST_BODY_MAX) {
+        return send_error(req, "400 Bad Request", "bad_body");
+    }
+    const int got = recv_body(req, (char *)s_body, req->content_len);
+    if (got < 0 || (size_t)got != req->content_len) {
+        return send_error(req, "400 Bad Request", "bad_body");
+    }
+
+    cJSON *root = cJSON_ParseWithLength((const char *)s_body, (size_t)got);
+    if (root == NULL) {
+        return send_error(req, "400 Bad Request", "bad_body");
+    }
+
+    /* mac：必填、6 段 */
+    const cJSON *mac_item = cJSON_GetObjectItemCaseSensitive(root, "mac");
+    uint8_t mac[6];
+    if (!cJSON_IsString(mac_item) || !parse_mac(mac_item->valuestring, mac)) {
+        cJSON_Delete(root);
+        return send_error(req, "400 Bad Request", "bad_mac");
+    }
+
+    /* type：必填、只收 windows / linux */
+    const cJSON *type_item = cJSON_GetObjectItemCaseSensitive(root, "type");
+    uint8_t type = DEVICE_REG_TYPE_UNKNOWN;
+    const char *prefix = NULL;
+    if (!cJSON_IsString(type_item) ||
+        !parse_type(type_item->valuestring, &type, &prefix)) {
+        cJSON_Delete(root);
+        return send_error(req, "400 Bad Request", "bad_type");
+    }
+
+    /* name：选填，≤23 字节；超长直接 400，不静默截断（截断会变成两台同名设备） */
+    const cJSON *name_item = cJSON_GetObjectItemCaseSensitive(root, "name");
+    char name[DEVICE_REGISTRY_NAME_LEN];
+    name[0] = '\0';
+    if (name_item != NULL) {
+        if (!cJSON_IsString(name_item) || name_item->valuestring == NULL) {
+            cJSON_Delete(root);
+            return send_error(req, "400 Bad Request", "bad_body");
+        }
+        if (strlen(name_item->valuestring) > DEVICE_NAME_MAX) {
+            cJSON_Delete(root);
+            return send_error(req, "400 Bad Request", "bad_body");
+        }
+        snprintf(name, sizeof(name), "%s", name_item->valuestring);
+    }
+
+    /* device_id：前缀 + "-" + MAC **后 3 字节**（锁定；前 3 字节是厂商 OUI） */
+    char device_id[DEVICE_REGISTRY_ID_LEN];
+    snprintf(device_id, sizeof(device_id), "%s-%02x%02x%02x",
+             prefix, mac[3], mac[4], mac[5]);
+
+    /* name 为空时用派生 id 当显示名，APP 列表里不至于是一片空白。
+     * 派生 id 最长 11 字节（"windows-xxxxxx"），但仍显式截到 23 字节：
+     * 以后改前缀长度为更长的类型时不会在这里溢出。 */
+    if (name[0] == '\0') {
+        snprintf(name, sizeof(name), "%.*s", DEVICE_NAME_MAX, device_id);
+    }
+
+    cJSON_Delete(root);
+
+    /* ---- 分支 1/2：id 已在表里 ---- */
+    const int existing = device_registry_slot(device_id, (int)strlen(device_id));
+    if (existing >= 0) {
+        device_registry_entry_t e;
+        device_registry_get(existing, &e);
+
+        /* 已确认设备：绝不回 token（D06） */
+        if (e.reg_state == DEVICE_REG_STATE_ACTIVE) {
+            cJSON *resp = cJSON_CreateObject();
+            if (resp == NULL) {
+                return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                           "no memory");
+            }
+            cJSON_AddBoolToObject(resp, "ok", true);
+            cJSON_AddStringToObject(resp, "id", e.id);
+            cJSON_AddNumberToObject(resp, "slot", existing);
+            cJSON_AddStringToObject(resp, "state", "active");
+            return send_json(req, "200 OK", resp);
+        }
+
+        /* 已在等确认：续期并回原 token（APP 重试必须拿到同一凭据） */
+        if (e.reg_state == DEVICE_REG_STATE_PENDING) {
+            const esp_err_t begin_err =
+                device_pending_begin(existing, e.id, name, type);
+            if (begin_err != ESP_OK) {
+                /* 另一个槽位已经有 pending：一次只允许一台（D04）。
+                 * 这里不能用 slots_full——APP 会误判成「槽位已满」。 */
+                return send_error(req, "409 Conflict", "pending_busy");
+            }
+            /* 重试可能带了新名字 / 新类型：同步回槽位，确认后 GET 才是最新的 */
+            (void)device_registry_add(existing, e.id, name, type,
+                                      DEVICE_REG_STATE_PENDING);
+
+            char token[33];
+            device_pending_token(token);
+
+            cJSON *resp = cJSON_CreateObject();
+            if (resp == NULL) {
+                return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                           "no memory");
+            }
+            cJSON_AddBoolToObject(resp, "ok", true);
+            cJSON_AddStringToObject(resp, "id", e.id);
+            cJSON_AddNumberToObject(resp, "slot", existing);
+            cJSON_AddStringToObject(resp, "token", token);
+            cJSON_AddStringToObject(resp, "state", "pending");
+            cJSON_AddNumberToObject(resp, "ttl_s",
+                                    DEVICE_PENDING_TTL_MS / 1000);
+            return send_json(req, "200 OK", resp);
+        }
+    }
+
+    /* ---- 分支 3：新设备，找空槽 ---- */
+    const int slot = device_registry_slot_free();
+    if (slot < 0) {
+        return send_error(req, "409 Conflict", "slots_full");
+    }
+
+    /* 设置页关掉了「需屏确认」：仍然走同一套 pending 生成 + 确认落盘，
+     * 只是不弹窗、立即确认。复用一套代码是为了 token / NVS / 回滚语义一致。 */
+    const bool need_confirm = device_pending_require_confirm();
+
+    esp_err_t err = device_registry_add(slot, device_id, name, type,
+                                        DEVICE_REG_STATE_PENDING);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "add '%s' to slot %d failed: %s", device_id, slot,
+                 esp_err_to_name(err));
+        return send_error(req, "500 Internal Server Error", "internal");
+    }
+
+    /* 已有别的 pending：一次只允许一台（D04）。先 begin，失败再撤槽，
+     * 避免先查后用的竞态把屏幕上的 pending 覆盖掉。 */
+    err = device_pending_begin(slot, device_id, name, type);
+    if (err != ESP_OK) {
+        (void)device_registry_remove(slot);
+        return send_error(req, "409 Conflict", "pending_busy");
+    }
+
+    char token[33];
+    device_pending_token(token);
+
+    if (!need_confirm) {
+        /* 自动接入：直接确认落盘（整表 NVS 也在这里写）。
+         * confirm 失败内部已回滚成 reject（槽位/ token 都不留）。 */
+        err = device_pending_confirm();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "auto-confirm '%s' failed: %s", device_id,
+                     esp_err_to_name(err));
+            return send_error(req, "500 Internal Server Error", "internal");
+        }
+        ESP_LOGI(TAG, "device '%s' auto-confirmed in slot %d", device_id, slot);
+    }
+
+    cJSON *resp = cJSON_CreateObject();
+    if (resp == NULL) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no memory");
+    }
+    cJSON_AddBoolToObject(resp, "ok", true);
+    cJSON_AddStringToObject(resp, "id", device_id);
+    cJSON_AddNumberToObject(resp, "slot", slot);
+    /* 锁定：自动接入也回 token，便于排障 */
+    cJSON_AddStringToObject(resp, "token", token);
+    cJSON_AddStringToObject(resp, "state", need_confirm ? "pending" : "active");
+    if (need_confirm) {
+        cJSON_AddNumberToObject(resp, "ttl_s", DEVICE_PENDING_TTL_MS / 1000);
+    }
+    return send_json(req, "200 OK", resp);
+}
+
+/**
+ * DELETE /api/v1/devices/{id}
+ *
+ * 顺序：清 pending（如果删的正是屏上这台）→ 清槽位 → 清 token →
+ * 清 metrics/status/ingest 快照（R4 槽位复用）→ 整表落 NVS。
+ */
+static esp_err_t devices_delete_handler(httpd_req_t *req)
+{
+    if (require_admin(req) != ESP_OK) {
+        return ESP_OK;
+    }
+
+    static const char PREFIX[] = DEVICES_PREFIX;
+    const size_t prefix_len = sizeof(PREFIX) - 1;
+    const size_t uri_len = strlen(req->uri);
+    if (uri_len <= prefix_len || strncmp(req->uri, PREFIX, prefix_len) != 0) {
+        return send_error(req, "404 Not Found", "unknown_device");
+    }
+    const char *id = req->uri + prefix_len;
+    const int id_len = (int)(uri_len - prefix_len);
+    const int slot = device_registry_slot(id, id_len);
+    if (slot < 0) {
+        return send_error(req, "404 Not Found", "unknown_device");
+    }
+
+    device_registry_entry_t entry;
+    device_registry_get(slot, &entry);
+
+    /* 删的正是屏上待确认的那台：pending 必须先取消，否则它会继续弹窗/超时
+     * 再去 remove 一个已经换主的槽位。reject() 内部已经 remove + 清 token，
+     * 这里不能再删第二次（第二次会因槽位已空而失败）。 */
+    bool slot_removed = false;
+    if (device_pending_active() && device_pending_slot() == slot) {
+        device_pending_reject();
+        slot_removed = true;
+    }
+
+    if (!slot_removed) {
+        const esp_err_t err = device_registry_remove(slot);
+        if (err != ESP_OK) {
+            return send_error(req, "500 Internal Server Error", "internal");
+        }
+    }
+    (void)device_auth_clear_device_token(slot);
+    device_metrics_clear(slot);
+    device_status_clear(slot);
+    device_ingest_clear_meta(slot);
+
+    /* 整表落盘：删完默认设备后重启不能复活（D07 / R1） */
+    esp_err_t err = device_pending_persist_active_table();
+    if (err != ESP_OK) {
+        /* 内存态已删；NVS 没写成功只告警——重启会复活，但当前这次删除
+         * 对设备端仍然生效（旧 token 已清）。 */
+        ESP_LOGW(TAG, "delete '%s': persist failed: %s", entry.id,
+                 esp_err_to_name(err));
+    }
+
+    ESP_LOGI(TAG, "device '%s' deleted from slot %d", entry.id, slot);
+
+    cJSON *resp = cJSON_CreateObject();
+    if (resp == NULL) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no memory");
+    }
+    cJSON_AddBoolToObject(resp, "ok", true);
+    cJSON_AddStringToObject(resp, "id", entry.id);
     return send_json(req, "200 OK", resp);
 }
 
@@ -593,15 +993,31 @@ esp_err_t http_api_register(httpd_handle_t server)
         .handler = devices_patch_handler,
         .user_ctx = NULL,
     };
+    /* M1 D13：新增设备 / 删除设备。两条都靠 uri_match_fn 通配匹配。 */
+    const httpd_uri_t devices_create_uri = {
+        .uri = "/api/v1/devices",
+        .method = HTTP_POST,
+        .handler = devices_create_handler,
+        .user_ctx = NULL,
+    };
+    const httpd_uri_t devices_delete_uri = {
+        .uri = "/api/v1/devices/*",
+        .method = HTTP_DELETE,
+        .handler = devices_delete_handler,
+        .user_ctx = NULL,
+    };
 
     if (httpd_register_uri_handler(server, &ingest_uri) != ESP_OK ||
         httpd_register_uri_handler(server, &devices_uri) != ESP_OK ||
-        httpd_register_uri_handler(server, &devices_patch_uri) != ESP_OK) {
+        httpd_register_uri_handler(server, &devices_patch_uri) != ESP_OK ||
+        httpd_register_uri_handler(server, &devices_create_uri) != ESP_OK ||
+        httpd_register_uri_handler(server, &devices_delete_uri) != ESP_OK) {
         ESP_LOGE(TAG, "register /api/v1/{id} failed");
         return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "registered /api/v1/ingest, /api/v1/devices, /api/v1/devices/*");
+    ESP_LOGI(TAG, "registered /api/v1/ingest, /api/v1/devices (GET/POST), "
+                  "/api/v1/devices/* (PATCH/DELETE)");
 
     /* 批次 E：日志接口由独立模块注册，失败只记 WARN（上面 3 条已经注册好了，
      * 不为一条诊断接口把整个 httpd 停掉）。 */

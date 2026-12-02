@@ -64,6 +64,7 @@ typedef struct {
 #define INGEST_RC_BAD_STATUS      (4006)
 #define INGEST_RC_UNKNOWN_DEVICE  (403)
 #define INGEST_RC_DISABLED        (4031)
+#define INGEST_RC_PENDING         (4032)  /*!< 槽位待屏确认，token 尚未生效 */
 #define INGEST_RC_INTERNAL        (500)
 #define INGEST_RC_NOT_READY       (503)
 
@@ -95,6 +96,14 @@ int device_ingest_accept_http(const char *json, size_t len);
 
 /** 读一台设备的链路元信息（供 /api/v1/devices 使用） */
 void device_ingest_get_meta(int slot, ingest_meta_t *out);
+
+/**
+ * @brief 清空某个槽位的链路元信息（M1 槽位复用，R4）
+ *
+ * DELETE /api/v1/devices/{id} 之后必须调用：否则新设备会继承旧设备的
+ * boot_id / seq，首帧可能被去重逻辑当成重复帧丢掉。
+ */
+void device_ingest_clear_meta(int slot);
 
 /**
  * @brief 汇入一次主动探测结果（本期空桩）

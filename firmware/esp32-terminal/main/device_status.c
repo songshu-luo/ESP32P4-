@@ -321,6 +321,20 @@ void device_status_get(int slot, device_status_t *out)
     xSemaphoreGive(s_lock);
 }
 
+void device_status_clear(int slot)
+{
+    if (!s_initialized || slot < 0 || slot >= DEVICE_REGISTRY_MAX_DEVICES ||
+        s_lock == NULL) {
+        return;
+    }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return;
+    }
+    memset(&s_snapshot[slot], 0, sizeof(s_snapshot[slot]));
+    s_last_arrival_us[slot] = 0;
+    xSemaphoreGive(s_lock);
+}
+
 /* ------------------------------------------------------------ 五态采样 */
 
 /* 进入某个 link_state 的瞬间清计数（R3，防抖不抖动）。
@@ -404,15 +418,27 @@ static void status_sampler_task(void *arg)
 
     for (;;) {
         const int64_t now_us = esp_timer_get_time();
-        const int count = device_registry_count();
         /* 先取启用标志再拿状态锁：device_ingest 的加锁顺序是
-         * registry → status，这里反过来会形成 ABBA 死锁。 */
+         * registry → status，这里反过来会形成 ABBA 死锁。
+         * M1：DELETE 会在表中间留洞，空槽不推进状态机。 */
         bool enabled[DEVICE_REGISTRY_MAX_DEVICES] = {0};
-        for (int slot = 0; slot < count && slot < DEVICE_REGISTRY_MAX_DEVICES; slot++) {
+        bool present[DEVICE_REGISTRY_MAX_DEVICES] = {0};
+        for (int slot = 0; slot < DEVICE_REGISTRY_MAX_DEVICES; slot++) {
+            device_registry_entry_t entry;
+            device_registry_get(slot, &entry);
+            if (entry.id[0] == '\0') {
+                continue;
+            }
+            present[slot] = true;
             enabled[slot] = device_registry_is_enabled(slot);
         }
+        /* 持 status 锁期间**不能**再调 registry：加锁顺序是 registry → status，
+         * 反过来会 ABBA 死锁。所以「这一槽有没有设备」也在锁外先取好。 */
         if (s_lock != NULL && xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
-            for (int slot = 0; slot < count && slot < DEVICE_REGISTRY_MAX_DEVICES; slot++) {
+            for (int slot = 0; slot < DEVICE_REGISTRY_MAX_DEVICES; slot++) {
+                if (!present[slot]) {
+                    continue;
+                }
                 sampler_step(slot, now_us, enabled[slot]);
             }
             xSemaphoreGive(s_lock);

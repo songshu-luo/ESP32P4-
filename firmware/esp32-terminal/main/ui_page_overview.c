@@ -129,8 +129,14 @@ static void apply_device_slot(int slot, const device_registry_entry_t *entry)
     lv_label_set_text(s_ctx.lbl_dev_name[slot],
                       entry->name[0] ? entry->name : entry->id);
 
+    /* M1：还在等屏确认的设备没有帧，显示「待确认」比「未知」准确 */
     lv_color_t state_color = COLOR_MUTED;
-    const char *state = state_text(&st, &state_color);
+    const char *state = (entry->reg_state == DEVICE_REG_STATE_PENDING)
+                            ? "待确认"
+                            : state_text(&st, &state_color);
+    if (entry->reg_state == DEVICE_REG_STATE_PENDING) {
+        state_color = COLOR_WARN;
+    }
     lv_label_set_text(s_ctx.lbl_dev_state[slot], state);
     lv_obj_set_style_text_color(s_ctx.lbl_dev_state[slot], state_color, 0);
 
@@ -167,11 +173,12 @@ static void devices_poll_cb(lv_timer_t *timer)
 {
     (void)timer;
 
-    const int count = device_registry_count();
+    /* M1： DELETE 会在表中间留下空槽（槽位号不复用给不相关的设备），
+     * 所以这里按「id 是否为空」判断有没有设备，而不是只看 slot < count。 */
     for (int slot = 0; slot < UI_DEVICE_SLOTS; slot++) {
-        if (slot < count) {
-            device_registry_entry_t entry;
-            device_registry_get(slot, &entry);
+        device_registry_entry_t entry;
+        device_registry_get(slot, &entry);
+        if (entry.id[0] != '\0') {
             apply_device_slot(slot, &entry);
         } else {
             apply_empty_slot(slot);
