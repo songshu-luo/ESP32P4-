@@ -1,0 +1,81 @@
+# Linux 被控端 Agent（M2a）
+
+把一台 Linux 机器的 CPU / 内存 / 磁盘 / 温度 / 网络，通过 **纯 HTTP** 上报给 Smart Terminal 板子。
+
+- **纯 HTTP**：产品版不带 MQTT（方案 D15），本目录不含任何 paho 依赖。
+- **纯标准库**：只用 `python3` 自带模块，不装 pip 包，不用 psutil。
+- **复用发送层**：`agents/common/sender.py` 负责 `seq`、0.5 s 限流、401/403 退避、8 KB 上限，本目录不重复实现。
+
+## 安装（一条命令）
+
+先在板子/APP 侧注册设备、记下返回的 `id` 与 `token`，**并在板子屏上按「允许」**，然后在被控机上执行：
+
+```bash
+sudo bash install-linux.sh --id linux-3f2a91 --token <32位hex> --board http://192.168.50.10
+```
+
+装完自检查：
+
+```bash
+systemctl status smart-terminal-agent --no-pager
+journalctl -u smart-terminal-agent -f
+```
+
+> 板子上还没按「允许」时，日志会出现 `403 pending`——这是流程要求，不是故障。
+
+## 卸载
+
+```bash
+sudo bash uninstall-linux.sh           # 保留配置
+sudo bash uninstall-linux.sh --purge   # 连 token 一起删
+```
+
+板子上的设备记录不会自己消失，需要在设备列表里手动删除，token 才会被吊销。
+
+## 配置项（`/etc/smart-terminal-agent/agent.env`，权限 600）
+
+| 键 | 必填 | 说明 |
+|---|---|---|
+| `DEVICE_ID` | 是 | 板子分配的 id，形如 `linux-3f2a91` |
+| `DEVICE_TOKEN` | 是 | 屏确认后生效的 32 位 hex |
+| `BOARD_URL` | 是 | 例 `http://192.168.50.10` |
+| `METRICS_INTERVAL` | 否 | 默认 2 秒 |
+| `STATUS_INTERVAL` | 否 | 默认 5 秒 |
+| `LOG_LEVEL` | 否 | `DEBUG`/`INFO`/`WARNING` |
+
+环境变量优先于文件。改完配置后 `systemctl restart smart-terminal-agent`。
+
+## 排错
+
+先不联网，只打印将要发送的两帧：
+
+```bash
+env DEVICE_ID=linux-test DEVICE_TOKEN=dummy BOARD_URL=http://127.0.0.1 \
+  python3 linux_agent.py --once --dry-run
+```
+
+| 现象 | 原因 / 处理 |
+|---|---|
+| `403 pending` | 板子上还没按「允许」 |
+| `401` | token 不对，或设备已被删除（重装需重新注册） |
+| `403 unknown_device` | 设备记录已被删除，需重新注册 |
+| `429` | 发得太快（<0.5 s 间隔），`Sender` 一般会自动退避；持续出现请查系统时间是否跳变 |
+| 温度显示 `--` | 该机器没有可读的 `thermal_zone`，属正常（协议要求缺数据给 null，不给 0） |
+| 服务起不来 | `journalctl -u smart-terminal-agent -n 50 --no-pager` |
+
+## 采集口径
+
+`metrics_linux.py` 的键与 `agents/windows/metrics.py` 的 `snapshot()` 完全对齐：
+`cpu{usage_percent,load1,load5,load15,cores,physical_cores}`、`memory`、`temperature`、
+`disk`、`disks`、`network`、`processes`、`process_count`、`gpu`、`services`、`uptime_seconds`。
+
+- 读不到就 `None`（屏幕显示 `--`），**不用 0 冒充**；
+- `disks` / `network.interfaces` 各最多 4 条，`processes` 只给计数（帧必须 < 8192 B）；
+- `services` 本期为空对象，安全服务巡查留到后续批次。
+
+## 自测
+
+```bash
+python3 -m py_compile linux_agent.py metrics_linux.py config.py
+bash -n install-linux.sh && bash -n uninstall-linux.sh
+```
