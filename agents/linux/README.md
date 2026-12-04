@@ -1,4 +1,4 @@
-# Linux 被控端 Agent（M2a）
+# Linux 被控端 Agent（M2a / M2b-B3）
 
 把一台 Linux 机器的 CPU / 内存 / 磁盘 / 温度 / 网络，通过 **纯 HTTP** 上报给 Smart Terminal 板子。
 
@@ -6,22 +6,39 @@
 - **纯标准库**：只用 `python3` 自带模块，不装 pip 包，不用 psutil。
 - **复用发送层**：`agents/common/sender.py` 负责 `seq`、0.5 s 限流、401/403 退避、8 KB 上限，本目录不重复实现。
 
-## 安装（一条命令）
+## 安装（一条命令，自包含下载）
 
-先在板子/APP 侧注册设备、记下返回的 `id` 与 `token`，**并在板子屏上按「允许」**，然后在被控机上执行：
+在 APP 的接入向导里登记设备并屏上按「允许」，向导会直接给出这条命令；也可以照下面手写：
 
 ```bash
-sudo bash install-linux.sh --id linux-3f2a91 --token <32位hex> --board http://192.168.50.10
+curl -fsSL http://192.168.50.10/agent/install-linux.sh \
+  | sudo sh -s -- --id linux-3f2a91 --token <32位hex> --board http://192.168.50.10
 ```
+
+脚本自己从板子 `GET /agent/linux-agent.tar.gz` 取 agent，做四件事：
+
+1. 检查 `python3`（3.7+）、`curl`/`wget`，并先探一次 `/api/status`，连不上直接给排查方向；
+2. 解包装到 `/opt/smart-terminal-agent`；
+3. 写 `/etc/smart-terminal-agent/agent.env`（600，含 token）；
+4. **先 `--once` 推一帧**（token 错 / 还是 pending 立刻就能看出来），再挂 systemd；
+   没有 systemd 的机器自动降级 `nohup`（日志 `/var/log/smart-terminal-agent.log`，重启不自启）。
+
+> 脚本是 POSIX sh 兼容的（板子文档里那条命令是 `| sudo sh -s --`，Ubuntu 的 sh 是 dash），
+> 别往里加 `BASH_SOURCE`、数组、`pipefail` 这类 bash 专有语法。
+
+可选参数：`--force` 覆盖已存在且 token 不同的配置；`--no-systemd` 强制 nohup；
+`--dir PATH` 指定临时下载目录（默认自动建、装完删）。
 
 装完自检查：
 
 ```bash
-systemctl status smart-terminal-agent --no-pager
+systemctl status smart-terminal-agent --no-pager     # 有 systemd
 journalctl -u smart-terminal-agent -f
+tail -f /var/log/smart-terminal-agent.log           # nohup 形态
 ```
 
 > 板子上还没按「允许」时，日志会出现 `403 pending`——这是流程要求，不是故障。
+> 装完瞬间可能看到一条 `429 被固件限流`，那是首帧与常驻进程撞窗口，`Sender` 会自动退避重试。
 
 ## 卸载
 
