@@ -207,6 +207,13 @@ static void build_confirm_card(lv_obj_t *parent){
     lv_obj_t *cap = ui_label(card, &lv_font_cjk_16, COLOR_TEXT, "接入确认");
     lv_obj_align(cap, LV_ALIGN_LEFT_MID, 0, 0);
 
+    /* 现场最容易卡住的一步：想加设备却在板子上找按钮。
+     * 这里用子集字库里已有的字（新/设/备/请/用/接/入 + ASCII）写一句指路，
+     * 免得为此重新生成 CJK 字库。 */
+    lv_obj_t *add_hint = ui_label(card, &lv_font_cjk_16, COLOR_MUTED,
+                                  "新设备请用 APP 接入");
+    lv_obj_align(add_hint, LV_ALIGN_LEFT_MID, 76, 0);
+
     lv_obj_t *btn = lv_button_create(card);
     lv_obj_align(btn, LV_ALIGN_RIGHT_MID, 0, 0);
     lv_obj_set_size(btn, 260, 32);
