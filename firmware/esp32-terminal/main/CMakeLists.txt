@@ -21,11 +21,15 @@ idf_component_register(SRCS "main.c" "app_ui.c" "ui_page_overview.c" "ui_page_mo
                             "device_ingest.c" "device_auth.c" "http_ingest.c"
                             "device_store.c" "device_pending.c"
                             "api_logs.c" "log_file.c"
-                            "ota_update.c" "ota_web.c"
+                            "ota_update.c" "ota_web.c" "agent_serve.c"
                             "fonts/lv_font_cjk_16.c" "fonts/lv_font_cjk_20.c" "fonts/lv_font_cjk_28.c"
                        INCLUDE_DIRS "." "fonts"
                        REQUIRES esp32_p4_function_ev_board esp_lvgl_port esp_eth esp_netif esp_event mqtt json
                                 esp_http_server esp_http_client app_update esp_app_format mbedtls
                                 esp_driver_jpeg fatfs
                                 nvs_flash esp_driver_usb_serial_jtag
-                       PRIV_REQUIRES spi_flash esp_timer esp_psram esp_hw_support lwip)
+                       PRIV_REQUIRES spi_flash esp_timer esp_psram esp_hw_support lwip
+                       # /agent/ 分发的安装资产（M2b B2a）：由 tools/pack_agent_assets.sh
+                       # 从仓库 agents/ 生成。改 agent 源码后必须重跑脚本 + 重新烧录。
+                       EMBED_FILES "agent_assets/install-linux.sh"
+                                   "agent_assets/linux-agent.tar.gz")

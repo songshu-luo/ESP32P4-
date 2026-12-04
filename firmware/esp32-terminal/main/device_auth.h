@@ -20,6 +20,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 
 #include "esp_err.h"
 
@@ -78,3 +79,19 @@ esp_err_t device_auth_set_device_token(int slot, const char *token_hex32);
  * erase `d{slot}` 并 commit，内存同步清零。槽位本来就没有 token 也算成功。
  */
 esp_err_t device_auth_clear_device_token(int slot);
+
+/* ------------------------------------------------------- M2b：屏幕显示接入码 */
+
+/**
+ * @brief 复制 admin token 明文（**仅供板子屏幕「设备接入码」显示**）
+ *
+ * 本函数是「token 永不回显」约定的唯一例外，调用方只允许是设置页 UI。
+ * 严禁用于日志、HTTP 响应或任何对外通道；展示完调用方必须立即清零缓冲。
+ *
+ * @param out     输出缓冲，成功时写入 32 个十六进制字符 + '\0'
+ * @param out_len 缓冲长度，必须 ≥ 33
+ *
+ * @return ESP_OK 成功；未配置或 NVS 未就绪返回 ESP_ERR_NOT_FOUND；
+ *         参数非法返回 ESP_ERR_INVALID_ARG（此时 out 不做任何写入）
+ */
+esp_err_t device_auth_copy_admin_token(char *out, size_t out_len);

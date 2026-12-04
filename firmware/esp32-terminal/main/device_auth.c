@@ -299,6 +299,22 @@ bool device_auth_device_ready(int slot)
     return s_nvs_ok && slot >= 0 && slot < AUTH_SLOTS && s_device[slot][0] != '\0';
 }
 
+/* M2b：屏幕「设备接入码」显示用。这是全工程唯一把 token 明文交出去的地方，
+ * 调用方只能是设置页 UI；日志、HTTP、串口一律不得调用。 */
+esp_err_t device_auth_copy_admin_token(char *out, size_t out_len)
+{
+    if (out == NULL || out_len < (size_t)AUTH_TOKEN_LEN + 1) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_nvs_ok || s_admin[0] == '\0') {
+        out[0] = '\0';
+        return ESP_ERR_NOT_FOUND;
+    }
+    memcpy(out, s_admin, (size_t)AUTH_TOKEN_LEN);
+    out[AUTH_TOKEN_LEN] = '\0';
+    return ESP_OK;
+}
+
 bool device_auth_check_admin(const char *token)
 {
     if (s_lock == NULL || !device_auth_admin_ready()) {

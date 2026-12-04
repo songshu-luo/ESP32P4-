@@ -32,6 +32,7 @@
 #include "esp_timer.h"
 
 #include "app_settings.h"
+#include "device_auth.h"
 #include "device_pending.h"
 #include "eth_link.h"
 #include "log_ring.h"
@@ -78,6 +79,10 @@ static lv_obj_t *s_lbl_log_body;
 
 /* 卡 C 第 4 行：新设备接入开关（M1 D12） */
 static lv_obj_t *s_lbl_confirm;
+
+/* M2b B2a：接入码弹层（默认隐藏，点卡 F 的「显示」才出现） */
+static lv_obj_t *s_overlay_token;
+static lv_obj_t *s_lbl_token;
 
 /* 日志快照缓冲：LVGL 定时器回调里用静态区，避免占 LVGL 任务栈 */
 static char s_log_buf[SETTINGS_LOG_BUF_LEN];
@@ -157,14 +162,44 @@ static void confirm_toggle_cb(lv_event_t *e)
     lv_obj_set_style_border_color(btn, next ? COLOR_OK : COLOR_MUTED, 0);
 }
 
+/* -------------------------------------------------- 接入码弹层（M2b B2a） */
+
+/* 「确定」：关闭弹层并把明文从标签上撤掉，不留在界面上 */
+static void token_close_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_overlay_token == NULL || s_lbl_token == NULL) {
+        return;
+    }
+    lv_label_set_text(s_lbl_token, "--");
+    lv_obj_add_flag(s_overlay_token, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* 「显示」：读 admin token 明文并展开弹层。
+ *
+ * 这是全工程唯一展示 token 的地方；缓冲是栈上的局部数组，用完立即清零，
+ * 不进日志、不进任何结构体。读不到（未配置）就显示 "--"。 */
+static void token_show_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_overlay_token == NULL || s_lbl_token == NULL) {
+        return;
+    }
+    char token[33];                      /* 32 hex + '\0' */
+    const esp_err_t err = device_auth_copy_admin_token(token, sizeof(token));
+    lv_label_set_text(s_lbl_token, (err == ESP_OK) ? token : "--");
+    memset(token, 0, sizeof(token));
+    lv_obj_clear_flag(s_overlay_token, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_overlay_token);
+}
+
 /**
  * 卡 F：新设备接入开关（M1 D12，默认「需屏幕确认」）
  *
  * 页面 4 张 480x140 卡 + 976x130 日志卡已经占满 y=0..426，只剩底部 62 px，
  * 所以单独做一张 976x48 的窄条卡，不动其它卡的布局。
  */
-static void build_confirm_card(lv_obj_t *parent)
-{
+static void build_confirm_card(lv_obj_t *parent){
     lv_obj_t *card = ui_card(parent, 976, 48);
     lv_obj_set_pos(card, 16, 432);
     lv_obj_set_style_pad_all(card, 8, 0);
@@ -194,6 +229,75 @@ static void build_confirm_card(lv_obj_t *parent)
     lv_obj_set_clickable(s_lbl_confirm, false);
 
     lv_obj_add_event_cb(btn, confirm_toggle_cb, LV_EVENT_CLICKED, NULL);
+
+    /* 「显示」按钮：弹出 admin token（M2b B2a）。
+     * 放在右侧开关的左边（开关 260 宽、右对齐，这里再往左让 8 px 间隙），
+     * 不挤占左侧「接入确认」标题的位置。 */
+    lv_obj_t *btn_show = lv_button_create(card);
+    lv_obj_align(btn_show, LV_ALIGN_RIGHT_MID, -272, 0);
+    lv_obj_set_size(btn_show, 96, 32);
+    lv_obj_set_style_radius(btn_show, 8, 0);
+    lv_obj_set_style_bg_color(btn_show, COLOR_BAR, 0);
+    lv_obj_set_style_bg_opa(btn_show, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(btn_show, 1, 0);
+    lv_obj_set_style_border_color(btn_show, COLOR_MUTED, 0);
+    lv_obj_set_style_shadow_width(btn_show, 0, 0);
+    lv_obj_set_style_outline_width(btn_show, 0, 0);
+    lv_obj_set_style_pad_all(btn_show, 0, 0);
+
+    lv_obj_t *show_lbl = ui_label(btn_show, &lv_font_cjk_16, COLOR_TEXT, "显示");
+    lv_obj_center(show_lbl);
+    lv_obj_set_clickable(show_lbl, false);
+
+    lv_obj_add_event_cb(btn_show, token_show_cb, LV_EVENT_CLICKED, NULL);
+}
+
+/**
+ * 接入码弹层（M2b B2a）
+ *
+ * 设置页 6 张卡已占满 1024x488，没有空位再加一行，所以做成覆盖全屏的弹层：
+ * 卡 F 点「显示」→ 弹层出现（32 位明文）→ 点「确定」关闭。
+ * 弹层挂在 lv_layer_top()，不受 tabview 裁剪，切页也在最上层。
+ */
+static void build_token_overlay(void)
+{
+    lv_obj_t *top = lv_layer_top();
+    s_overlay_token = lv_obj_create(top);
+    lv_obj_set_size(s_overlay_token, lv_pct(100), lv_pct(100));
+    lv_obj_set_style_bg_color(s_overlay_token, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_overlay_token, LV_OPA_60, 0);
+    lv_obj_set_style_border_width(s_overlay_token, 0, 0);
+    lv_obj_set_style_radius(s_overlay_token, 0, 0);
+    lv_obj_set_style_pad_all(s_overlay_token, 0, 0);
+    lv_obj_clear_flag(s_overlay_token, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_overlay_token, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *panel = ui_card(s_overlay_token, 720, 220);
+    lv_obj_center(panel);
+
+    lv_obj_t *title = ui_label(panel, &lv_font_cjk_20, COLOR_TEXT, "设备接入码");
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 0);
+
+    s_lbl_token = ui_label(panel, &lv_font_cjk_20, COLOR_TEXT, "--");
+    lv_obj_align(s_lbl_token, LV_ALIGN_CENTER, 0, 0);
+
+    lv_obj_t *btn = lv_button_create(panel);
+    lv_obj_set_size(btn, 160, 40);
+    lv_obj_align(btn, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_radius(btn, 8, 0);
+    lv_obj_set_style_bg_color(btn, COLOR_BAR, 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(btn, 1, 0);
+    lv_obj_set_style_border_color(btn, COLOR_OK, 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_set_style_outline_width(btn, 0, 0);
+    lv_obj_set_style_pad_all(btn, 0, 0);
+
+    lv_obj_t *btn_lbl = ui_label(btn, &lv_font_cjk_16, COLOR_TEXT, "确定");
+    lv_obj_center(btn_lbl);
+    lv_obj_set_clickable(btn_lbl, false);
+
+    lv_obj_add_event_cb(btn, token_close_cb, LV_EVENT_CLICKED, NULL);
 }
 
 /* ---------------------------------------------------------------- 卡 A：显示 */
@@ -566,6 +670,7 @@ void ui_page_settings_build(lv_obj_t *page)
     build_firmware_card(page);
     build_log_card(page);
     build_confirm_card(page);
+    build_token_overlay();
 
     lv_timer_create(settings_poll_cb, SETTINGS_POLL_PERIOD_MS, NULL);
 

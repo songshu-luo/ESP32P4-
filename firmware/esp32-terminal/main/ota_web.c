@@ -27,6 +27,7 @@
 #include "eth_link.h"
 #include "http_ingest.h"
 #include "ota_update.h"
+#include "agent_serve.h"
 
 static const char *TAG = "ota_web";
 
@@ -243,6 +244,18 @@ static void ota_web_task(void *arg)
      * 失败就整体停掉 httpd——半套 API 比明确不可用更难排查。 */
     if (http_api_register(s_server) != ESP_OK) {
         ESP_LOGE(TAG, "api register failed");
+        httpd_stop(s_server);
+        s_server = NULL;
+        s_started = false;
+        s_httpd_ready = false;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    /* /agent/ 安装资产（M2b B2a）：同样在 httpd 起来之后注册。
+     * 注册失败按同一口径处理——半套服务比明确不可用更难排查。 */
+    if (agent_serve_register(s_server) != ESP_OK) {
+        ESP_LOGE(TAG, "agent serve register failed");
         httpd_stop(s_server);
         s_server = NULL;
         s_started = false;
