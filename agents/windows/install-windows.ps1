@@ -148,13 +148,28 @@ Write-Host "已写入配置：$EnvPath（UTF-8 无 BOM，LF）" -ForegroundColor
 
 # 用 SID 而不是名字：中文/英文系统上 Administrators 的显示名不同。
 # /inheritance:r 去掉从 C:\ProgramData 继承来的 Users 权限。
+# 注意：目录要带 (OI)(CI) 才能让以后新建的日志文件继承；文件不能带 (OI)(CI)，
+# 否则 icacls 会把文件的 DACL 置空（实测：exe 连 SYSTEM 都跑不起来，任务 0x80070005）。
 $SystemSid = '*S-1-5-18'
 $AdminsSid = '*S-1-5-32-544'
 
 & icacls.exe $InstallDir /inheritance:r `
-    /grant:r "$($SystemSid):(OI)(CI)F" "$($AdminsSid):(OI)(CI)F" /T /C | Out-Null
+    /grant:r "$($SystemSid):(OI)(CI)F" "$($AdminsSid):(OI)(CI)F" | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "icacls 收紧目录权限失败（exit=$LASTEXITCODE）：$InstallDir"
+}
+
+foreach ($d in (Get-ChildItem -LiteralPath $InstallDir -Recurse -Directory -ErrorAction SilentlyContinue)) {
+    & icacls.exe $d.FullName /inheritance:r `
+        /grant:r "$($SystemSid):(OI)(CI)F" "$($AdminsSid):(OI)(CI)F" | Out-Null
+}
+
+foreach ($f in (Get-ChildItem -LiteralPath $InstallDir -Recurse -File -ErrorAction SilentlyContinue)) {
+    & icacls.exe $f.FullName /inheritance:r `
+        /grant:r "$($SystemSid):F" "$($AdminsSid):F" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls 收紧文件权限失败（exit=$LASTEXITCODE）：$($f.FullName)"
+    }
 }
 
 & icacls.exe $EnvPath /inheritance:r `
