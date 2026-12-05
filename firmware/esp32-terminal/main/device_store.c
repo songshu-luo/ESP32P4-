@@ -28,7 +28,7 @@ static const char *TAG = "dev_store";
 #define DEV_NAMESPACE   "dev"
 #define DEV_KEY_INITED  "inited"
 
-/* 键名最长 "id3"/"nm3"/"ty3"，8 字节足够 */
+/* 键名最长 "id3"/"nm3"/"ty3"/"mc3"，8 字节足够 */
 #define DEV_KEY_LEN     (8)
 
 /* ty 是 u8，值域 0..3；读回越界按 unknown 处理，不让坏数据污染显示 */
@@ -164,8 +164,16 @@ int device_store_load(device_store_entry_t *out, int max)
         }
         dst->type = type;
 
-        ESP_LOGI(TAG, "loaded slot %d = '%s' (%s, type %u)", slot, dst->id,
-                 dst->name[0] ? dst->name : "未命名", (unsigned)dst->type);
+        /* B4b：mc 是新增键，老记录读不到属正常情况，清空不告警 */
+        slot_key(key, sizeof(key), "mc", slot);
+        size_t mac_len = sizeof(dst->mac);
+        if (nvs_get_str(nvs, key, dst->mac, &mac_len) != ESP_OK) {
+            dst->mac[0] = '\0';
+        }
+
+        ESP_LOGI(TAG, "loaded slot %d = '%s' (%s, type %u, mac=%s)", slot,
+                 dst->id, dst->name[0] ? dst->name : "未命名", (unsigned)dst->type,
+                 dst->mac[0] ? dst->mac : "-");
         count++;
     }
 
@@ -214,6 +222,8 @@ esp_err_t device_store_save_all(const device_store_entry_t *entries, int count)
             (void)nvs_erase_key(nvs, key);
             slot_key(key, sizeof(key), "ty", slot);
             (void)nvs_erase_key(nvs, key);
+            slot_key(key, sizeof(key), "mc", slot);
+            (void)nvs_erase_key(nvs, key);
             continue;
         }
 
@@ -226,6 +236,14 @@ esp_err_t device_store_save_all(const device_store_entry_t *entries, int count)
         if (err == ESP_OK) {
             slot_key(key, sizeof(key), "ty", slot);
             err = nvs_set_u8(nvs, key, e->type);
+        }
+        if (err == ESP_OK && e->mac[0] != '\0') {
+            slot_key(key, sizeof(key), "mc", slot);
+            err = nvs_set_str(nvs, key, e->mac);
+        } else if (err == ESP_OK) {
+            /* 没 MAC 就确保旧值不残留（补录前后语义一致） */
+            slot_key(key, sizeof(key), "mc", slot);
+            (void)nvs_erase_key(nvs, key);
         }
         if (err != ESP_OK) {
             /* 半张表不提交；已写入的键在下次成功 save 时会被覆盖 */

@@ -245,7 +245,7 @@ int device_registry_slot_free(void)
 }
 
 esp_err_t device_registry_add(int slot, const char *id, const char *name,
-                              uint8_t type, uint8_t state)
+                              const char *mac, uint8_t type, uint8_t state)
 {
     if (!s_initialized || id == NULL || s_lock == NULL ||
         slot < 0 || slot >= DEVICE_REGISTRY_MAX_DEVICES) {
@@ -255,6 +255,11 @@ esp_err_t device_registry_add(int slot, const char *id, const char *name,
         return ESP_ERR_INVALID_ARG;
     }
     if (state != DEVICE_REG_STATE_ACTIVE && state != DEVICE_REG_STATE_PENDING) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* mac 只接受「空」或「17 字符规范串」，避免把半截值写进 NVS */
+    if (mac != NULL && mac[0] != '\0' &&
+        strlen(mac) != DEVICE_REGISTRY_MAC_LEN - 1) {
         return ESP_ERR_INVALID_ARG;
     }
     if (type > DEVICE_REG_TYPE_UNKNOWN) {
@@ -283,6 +288,8 @@ esp_err_t device_registry_add(int slot, const char *id, const char *name,
     snprintf(s_slots[slot].id, sizeof(s_slots[slot].id), "%s", id);
     snprintf(s_slots[slot].name, sizeof(s_slots[slot].name), "%s",
              name != NULL ? name : "");
+    snprintf(s_slots[slot].mac, sizeof(s_slots[slot].mac), "%s",
+             mac != NULL ? mac : "");
     s_slots[slot].type = type;
     s_slots[slot].reg_state = state;
     s_slots[slot].enabled = true;
@@ -292,10 +299,55 @@ esp_err_t device_registry_add(int slot, const char *id, const char *name,
     }
 
     xSemaphoreGive(s_lock);
-    ESP_LOGI(TAG, "slot %d add '%s' (%s, type %u, state %u)", slot, id,
+    ESP_LOGI(TAG, "slot %d add '%s' (%s, type %u, state %u, mac=%s)", slot, id,
              name != NULL && name[0] ? name : "未命名", (unsigned)type,
-             (unsigned)state);
+             (unsigned)state,
+             mac != NULL && mac[0] ? mac : "-");
     return ESP_OK;
+}
+
+esp_err_t device_registry_set_mac(int slot, const char *mac)
+{
+    if (!s_initialized || s_lock == NULL ||
+        slot < 0 || slot >= DEVICE_REGISTRY_MAX_DEVICES) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (mac != NULL && mac[0] != '\0' &&
+        strlen(mac) != DEVICE_REGISTRY_MAC_LEN - 1) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    if (slot >= s_count || s_slots[slot].id[0] == '\0') {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_INVALID_ARG;
+    }
+    snprintf(s_slots[slot].mac, sizeof(s_slots[slot].mac), "%s",
+             mac != NULL ? mac : "");
+    xSemaphoreGive(s_lock);
+    return ESP_OK;
+}
+
+int device_registry_slot_by_mac(const char *mac)
+{
+    if (!s_initialized || s_lock == NULL || mac == NULL || mac[0] == '\0' ||
+        strlen(mac) != DEVICE_REGISTRY_MAC_LEN - 1) {
+        return -1;
+    }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return -1;
+    }
+    int slot = -1;
+    for (int i = 0; i < s_count; i++) {
+        if (s_slots[i].id[0] != '\0' && s_slots[i].mac[0] != '\0' &&
+            strcmp(s_slots[i].mac, mac) == 0) {
+            slot = i;
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    return slot;
 }
 
 esp_err_t device_registry_remove(int slot)
@@ -443,6 +495,8 @@ static void load_from_nvs(void)
         snprintf(s_slots[slot].id, sizeof(s_slots[slot].id), "%s", entries[i].id);
         snprintf(s_slots[slot].name, sizeof(s_slots[slot].name), "%s",
                  entries[i].name);
+        snprintf(s_slots[slot].mac, sizeof(s_slots[slot].mac), "%s",
+                 entries[i].mac);
         s_slots[slot].type = entries[i].type;
         s_slots[slot].reg_state = DEVICE_REG_STATE_ACTIVE;
         s_slots[slot].enabled = true;
@@ -450,10 +504,11 @@ static void load_from_nvs(void)
         if (slot >= s_count) {
             s_count = slot + 1;
         }
-        ESP_LOGI(TAG, "slot %d = '%s' (%s, type %u, from nvs)", slot,
+        ESP_LOGI(TAG, "slot %d = '%s' (%s, type %u, mac=%s, from nvs)", slot,
                  s_slots[slot].id,
                  s_slots[slot].name[0] ? s_slots[slot].name : "未登记",
-                 (unsigned)s_slots[slot].type);
+                 (unsigned)s_slots[slot].type,
+                 s_slots[slot].mac[0] ? s_slots[slot].mac : "-");
     }
 }
 

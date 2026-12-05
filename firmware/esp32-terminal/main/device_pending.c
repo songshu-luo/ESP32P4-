@@ -106,6 +106,7 @@ static void pending_clear_locked(void)
 static esp_err_t persist_active_table(void)
 {
     device_store_entry_t entries[DEVICE_REGISTRY_MAX_DEVICES];
+    memset(entries, 0, sizeof(entries));   /* B4b：结构体加了 mac，必须先清零再挑字段 */
     int count = 0;
 
     for (int slot = 0; slot < DEVICE_REGISTRY_MAX_DEVICES; slot++) {
@@ -117,6 +118,7 @@ static esp_err_t persist_active_table(void)
         entries[count].slot = slot;
         snprintf(entries[count].id, sizeof(entries[count].id), "%s", e.id);
         snprintf(entries[count].name, sizeof(entries[count].name), "%s", e.name);
+        snprintf(entries[count].mac, sizeof(entries[count].mac), "%s", e.mac);
         entries[count].type = e.type;
         count++;
     }

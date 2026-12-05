@@ -1,16 +1,11 @@
-"""Windows 指标 Agent —— 主循环。
+"""Windows 指标 Agent —— 纯 HTTP + 设备 token。
 
-与泰山派 Agent（services/taishan-hub/agent/agent.py）同一套协议、同一套信封，
-只是采集端换成了 Win32 API。协议见 protocol/topics-v1.md：
+每 2 s 发一帧 metrics、每 5 s 发一帧 status，POST 到板子的
+{board}/api/v1/ingest，头 Authorization: Bearer <device token>。
+帧格式与采集节奏沿用 protocol/topics-v1.md，HTTP 外层由 common/sender.py 组。
 
-  - 每 2 s 发布 hub/v1/devices/windows-main/metrics（不 retained）
-  - 每 5 s 发布 hub/v1/devices/windows-main/status（retained）
-  - LWT：异常断开时 Broker 代发 state=offline
-  - 正常退出时显式补发一条 offline（systemd/任务计划程序停止属于正常断开，
-    Broker 不会触发 LWT）
-
-为什么没有 systemd：Windows 上用「任务计划程序」的开机启动项，
-所以日志写到 %ProgramData%\\taishan-hub\\logs\\，不用 journald。
+paho-mqtt 是可选的：老部署若还配了 MQTT 就继续双发；没装 paho 时只走 HTTP，
+不影响启动。日志写到 %ProgramData%\\SmartTerminal\\logs\\agent.log（5 MB × 3）。
 """
 
 from __future__ import annotations
@@ -18,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import logging.handlers
+import os
 import signal
 import socket
 import sys
@@ -26,11 +22,13 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+import argparse
+from urllib.parse import urlsplit
+
 try:
     import paho.mqtt.client as mqtt
-except ImportError:  # pragma: no cover
-    sys.stderr.write("缺少 paho-mqtt。请执行：pip install paho-mqtt\n")
-    raise
+except ImportError:  # paho 是可选依赖：只走 HTTP 的机器不需要它
+    mqtt = None
 
 from config import PROGRAMDATA, AgentConfig, ConfigError, load_config
 
@@ -47,32 +45,47 @@ except ModuleNotFoundError as _exc:  # 只有「找不到 common 包」才走回
             break
     from common.sender import Sender
 
-from metrics import (
-    CpuSample,
-    clock_synced,
-    cpu_usage_percent,
-    derive_procnet,
-    local_ip_addresses,
-    read_core_count,
-    read_cpu_sample,
-    read_disk,
-    read_disks,
-    read_gpu,
-    read_memory,
-    read_physical_cores,
-    read_services,
-    read_temperatures,
-    read_uptime_seconds,
-    sample_procnet,
-)
+try:
+    from metrics import (
+        CpuSample,
+        clock_synced,
+        cpu_usage_percent,
+        derive_procnet,
+        local_ip_addresses,
+        read_core_count,
+        read_cpu_sample,
+        read_disk,
+        read_disks,
+        read_gpu,
+        read_memory,
+        read_physical_cores,
+        read_services,
+        read_temperatures,
+        read_uptime_seconds,
+        sample_procnet,
+    )
+    _METRICS_ERROR: "Exception | None" = None
+except Exception as _exc:  # 非 Windows / 采集模块缺失：先让 --help 与配置校验可用
+    _METRICS_ERROR = _exc
+    CpuSample = Any  # 仅用于类型标注
+
+    def _metrics_unavailable(*_args, **_kwargs):
+        raise RuntimeError(f"指标采集不可用：{_METRICS_ERROR}")
+
+    clock_synced = cpu_usage_percent = derive_procnet = local_ip_addresses = \
+        read_core_count = read_cpu_sample = read_disk = read_disks = read_gpu = \
+        read_memory = read_physical_cores = read_services = read_temperatures = \
+        read_uptime_seconds = sample_procnet = _metrics_unavailable
 
 LOG = logging.getLogger("windows-agent")
 
-# paho 1.x / 2.x 回调签名不同；两台机器上装的版本可能不一样。
-_PAHO_V2 = hasattr(mqtt, "CallbackAPIVersion")
+# paho 1.x / 2.x 回调签名不同；没装 paho 时整条 MQTT 分支都不走。
+_PAHO_V2 = mqtt is not None and hasattr(mqtt, "CallbackAPIVersion")
 
-LOG_DIR = PROGRAMDATA / "taishan-hub" / "logs"
-LOG_FILE = LOG_DIR / "windows-agent.log"
+LOG_DIR = PROGRAMDATA / "SmartTerminal" / "logs"
+LOG_FILE = LOG_DIR / "agent.log"
+
+ALLOWED_BOARD_SCHEMES = ("http", "https")
 
 
 def utc_now_iso() -> str:
@@ -179,13 +192,29 @@ class Agent:
         self._seq = 0
         self._seq_lock = threading.Lock()
         self._cache = MetricCache(cfg)
-        self._client = self._build_client()
+
+        # MQTT 只在「装了 paho + 配置了 broker + push_mode 含 mqtt」时才起。
+        # 纯 HTTP 部署（默认）走不到这里，paho 不必安装。
+        self._client = None
+        self._use_mqtt = (
+            mqtt is not None
+            and cfg.push_mode in ("mqtt", "both")
+            and bool(cfg.broker_host)
+            and bool(cfg.username)
+        )
+        if self._use_mqtt:
+            self._client = self._build_client()
+        elif cfg.push_mode in ("mqtt", "both"):
+            LOG.warning("未安装 paho-mqtt 或未配置 MOSQUITTO_HOST，本次只走 HTTP")
+
         # MQTT 侧只给回调，Sender 不持有 paho 对象，也不导入 paho（R2）
-        self._sender = Sender(cfg, mqtt_publish=self._mqtt_publish)
+        self._sender = Sender(
+            cfg, mqtt_publish=self._mqtt_publish if self._use_mqtt else None
+        )
 
     # ---------- MQTT ----------
 
-    def _build_client(self) -> mqtt.Client:
+    def _build_client(self):
         cfg = self._cfg
         # client_id 固定，避免每次重连在 broker 上留一堆 session
         if _PAHO_V2:
@@ -248,33 +277,44 @@ class Agent:
         断线时不 publish：paho 会把 QoS1 消息排队，broker 恢复后一次性灌回去，
         既没有意义又挤占发送窗口。HTTP 通道不受影响。
         """
-        if not self._client.is_connected():
+        if self._client is None or not self._client.is_connected():
             return None
         info = self._client.publish(topic, json.dumps(envelope), qos=1, retain=retain)
         if info.rc != mqtt.MQTT_ERR_SUCCESS:
             LOG.warning("发布失败 topic=%s rc=%s", topic, info.rc)
         return info
 
-    def _publish_status(self) -> None:
+    def _status_envelope(self, *, state: str = "online") -> dict[str, Any]:
         cfg = self._cfg
-        self._sender.send("status", self._envelope(
+        if state == "online":
+            ips = local_ip_addresses(_push_host(cfg.board_url))
+            uptime = read_uptime_seconds()
+            synced = clock_synced()
+        else:
+            ips, uptime, synced = [], 0, False
+        return self._envelope(
             valid_for=cfg.status_valid_for,
             payload={
-                "state": "online",
+                "state": state,
                 "agent_version": cfg.agent_version,
                 "hostname": _hostname(),
-                "ips": local_ip_addresses(cfg.broker_host),
-                "uptime_seconds": read_uptime_seconds(),
-                "clock_synced": clock_synced(),
+                "ips": ips,
+                "uptime_seconds": uptime,
+                "clock_synced": synced,
             },
-        ), retain=True)
+        )
+
+    def _metrics_envelope(self) -> dict[str, Any]:
+        return self._envelope(
+            valid_for=self._cfg.metrics_valid_for,
+            payload=self._cache.snapshot(),
+        )
+
+    def _publish_status(self) -> None:
+        self._sender.send("status", self._status_envelope(), retain=True)
 
     def _publish_metrics(self) -> None:
-        cfg = self._cfg
-        self._sender.send("metrics", self._envelope(
-            valid_for=cfg.metrics_valid_for,
-            payload=self._cache.snapshot(),
-        ), retain=False)
+        self._sender.send("metrics", self._metrics_envelope(), retain=False)
 
     # ---------- 主循环 ----------
 
@@ -284,14 +324,19 @@ class Agent:
         self._cache.prime_cpu()
         self._cache.refresh(now)
 
-        self._client.connect_async(cfg.broker_host, cfg.broker_port, keepalive=30)
-        self._client.loop_start()
+        if self._client is not None:
+            self._client.connect_async(cfg.broker_host, cfg.broker_port, keepalive=30)
+            self._client.loop_start()
 
         next_metrics = now
-        # 首次 status 交给 on_connect 发（连上就发）。主循环这里错开一个周期：
-        # 固件单设备限流 2 req/s，启动瞬间 metrics + status + on_connect status
-        # 会挤成 3 个请求，白白吃一个 429。
-        next_status = now + cfg.status_interval
+        # 纯 HTTP：启动就发第一帧 status（板子要连续 2 帧才 online）。
+        # 有 MQTT 时首次 status 由 on_connect 发，主循环错开一个周期，避免启动
+        # 瞬间 metrics + status + on_connect status 挤成 3 个请求吃 429。
+        # Sender 自带 0.5 s 最小间隔，两帧不会撞在同一个 2 req/s 窗口里。
+        if self._client is None:
+            next_status = now
+        else:
+            next_status = now + cfg.status_interval
         while self._running:
             now = time.monotonic()
             self._cache.refresh(now)
@@ -310,8 +355,9 @@ class Agent:
         # 先让 HTTP 线程把最后一帧（offline）发出去，再断开 MQTT；
         # 最多等 2 s，网络卡住也不能拖住关停（D15）。
         self._sender.close(timeout=2.0)
-        self._client.loop_stop()
-        self._client.disconnect()
+        if self._client is not None:
+            self._client.loop_stop()
+            self._client.disconnect()
         return 0
 
     def stop(self, *_args) -> None:
@@ -326,18 +372,9 @@ class Agent:
         LWT 只在异常断开时由 Broker 代发；任务计划程序停止属于正常断开。
         MQTT 已断时也不能跳过——HTTP 通道仍然可用，正是双发的价值。
         """
-        cfg = self._cfg
-        info = self._sender.send("status", self._envelope(
-            valid_for=cfg.status_valid_for,
-            payload={
-                "state": "offline",
-                "agent_version": cfg.agent_version,
-                "hostname": _hostname(),
-                "ips": [],
-                "uptime_seconds": 0,
-                "clock_synced": False,
-            },
-        ), retain=True)
+        info = self._sender.send(
+            "status", self._status_envelope(state="offline"), retain=True
+        )
         if info is None:
             return
         try:
@@ -359,22 +396,28 @@ def _hostname() -> str:
 def _setup_logging() -> None:
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
     LOG.setLevel(logging.INFO)
+    LOG.propagate = False
 
-    console = logging.StreamHandler(sys.stdout)
-    console.setFormatter(fmt)
-    LOG.addHandler(console)
+    # 打包成 --windowed exe 时 sys.stdout/stderr 可能是 None，不能硬塞给 Handler
+    stream = sys.stderr if sys.stderr is not None else sys.stdout
+    if stream is not None:
+        console = logging.StreamHandler(stream)
+        console.setFormatter(fmt)
+        LOG.addHandler(console)
 
     # 任务计划程序启动时没有控制台，日志只落在文件里。
-    # 1 MB × 3 个文件，够查最近几天的断线。
-    try:
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-        fh = logging.handlers.RotatingFileHandler(
-            LOG_FILE, maxBytes=1024 * 1024, backupCount=3, encoding="utf-8"
-        )
-        fh.setFormatter(fmt)
-        LOG.addHandler(fh)
-    except OSError as exc:
-        LOG.warning("无法写日志文件 %s：%s（只输出到控制台）", LOG_FILE, exc)
+    # 5 MB × 3 个文件，够查最近几天的断线与板子返回码。
+    # 非 Windows（WSL 里跑 --help / --selftest）不建 ProgramData 目录。
+    if os.name == "nt":
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            fh = logging.handlers.RotatingFileHandler(
+                LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+            )
+            fh.setFormatter(fmt)
+            LOG.addHandler(fh)
+        except OSError as exc:
+            LOG.warning("无法写日志文件 %s：%s（只输出到控制台）", LOG_FILE, exc)
 
     # sender 是独立 logger（R7 要求名字固定为 "sender"），不是 windows-agent 的
     # 子 logger，不会自动继承这里的 handler。不桥接的话它的 INFO 汇总只会掉进
@@ -387,17 +430,126 @@ def _setup_logging() -> None:
             sender_log.addHandler(handler)
 
 
-def main() -> int:
-    _setup_logging()
+def _push_host(board_url: str) -> str:
+    """从 board_url 取 host，给 local_ip_addresses 选出通往板子的网卡。"""
     try:
-        cfg = load_config()
+        host = urlsplit(board_url).hostname
+    except ValueError:
+        host = None
+    return host or board_url
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="SmartTerminalAgent",
+        description="Windows 指标 Agent：纯 HTTP + 设备 token，POST 到板子 /api/v1/ingest。",
+        epilog="示例：SmartTerminalAgent.exe --config C:\\ProgramData\\SmartTerminal\\agent.env",
+    )
+    parser.add_argument(
+        "--config", metavar="PATH",
+        help="指定 env 配置文件（默认 C:\\ProgramData\\SmartTerminal\\agent.env）",
+    )
+    parser.add_argument("--board", metavar="URL", help="板子地址，如 http://192.168.0.100")
+    parser.add_argument("--id", metavar="DEVICE_ID", help="设备 ID，如 windows-xxxxxx")
+    parser.add_argument("--token", metavar="HEX32", help="设备 token（32 位 hex）")
+    parser.add_argument(
+        "--selftest", action="store_true",
+        help="只发一帧 status 和一帧 metrics，打印 HTTP 状态码与响应体；"
+             "两帧都 2xx 退出 0，否则 3（pending 403 属正常，说明板子已收到）",
+    )
+    return parser
+
+
+def _validate_board_url(board_url: str) -> None:
+    parts = urlsplit(board_url if "://" in board_url else f"http://{board_url}")
+    if parts.scheme not in ALLOWED_BOARD_SCHEMES or not parts.hostname:
+        raise ConfigError(
+            f"BOARD_URL 非法：{board_url!r}（需要 http://host[:port]，"
+            "如 http://192.168.0.100）"
+        )
+
+
+def _load(args: argparse.Namespace) -> AgentConfig:
+    cfg = load_config(
+        args.config,
+        overrides={"BOARD_URL": args.board, "DEVICE_ID": args.id, "TOKEN": args.token},
+    )
+    _validate_board_url(cfg.board_url)
+    return cfg
+
+
+def _selftest(cfg: AgentConfig) -> int:
+    """同步发一帧 status + 一帧 metrics；打印状态码和响应体前 200 字符。
+
+    复用 Sender 的组帧与 _post，保证与正常运行时字节级一致；不走 worker
+    线程，这样才能拿到每一帧的 HTTP 状态码。
+    """
+    try:
+        from metrics import read_cpu_sample  # noqa: F401  (确认采集模块真能用)
+    except Exception as exc:
+        print(f"selftest 失败：指标采集不可用（{exc}）", file=sys.stderr)
+        return 3
+
+    print(f"selftest：{cfg.device_id} -> {cfg.board_url.rstrip('/')}/api/v1/ingest")
+    agent = Agent(cfg)
+    sender = agent._sender
+    if not getattr(sender, "_use_http", False):
+        print("selftest 失败：HTTP 未启用（检查 BOARD_URL / TOKEN）", file=sys.stderr)
+        sender.close(timeout=0.1)
+        return 3
+
+    frames: list[tuple[str, dict[str, Any]]] = []
+    now = time.monotonic()
+    agent._cache.prime_cpu()
+    agent._cache.refresh(now)
+    frames.append(("status", agent._status_envelope()))
+    frames.append(("metrics", agent._metrics_envelope()))
+
+    failed = 0
+    try:
+        for index, (kind, envelope) in enumerate(frames):
+            if index:
+                time.sleep(0.6)  # 板子单设备限流 2 req/s，两帧之间留余量
+            body, seq = sender._build_body(kind, envelope)
+            print(f"[{kind}] seq={seq} {len(body)} 字节")
+            try:
+                code, text = sender._post(body)
+            except Exception as exc:
+                failed += 1
+                print(f"[{kind}] 网络错误：{type(exc).__name__}: {exc}")
+                continue
+            short = (text or "").strip().replace("\n", " ")[:200]
+            print(f"[{kind}] HTTP {code} {short}")
+            if not 200 <= code < 300:
+                failed += 1
+    finally:
+        sender.close(timeout=2.0)
+    return 0 if failed == 0 else 3
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    args = _build_parser().parse_args(argv)
+    _setup_logging()
+
+    try:
+        cfg = _load(args)
     except ConfigError as exc:
-        LOG.error("%s", exc)
+        # 三要素缺失 / 非法：说清楚缺什么、写哪儿，直接退出，不静默重试。
+        # LOG 的控制台 handler 打到 stderr，文件 handler 同时留一份（任务计划
+        # 程序启动时没有控制台，只能靠日志文件回溯）。
+        LOG.error("配置错误，Agent 未启动：\n%s", exc)
         return 2
 
-    LOG.info("启动：device=%s broker=%s:%s python=%s",
-             cfg.device_id, cfg.broker_host, cfg.broker_port,
-             ".".join(map(str, sys.version_info[:3])))
+    if args.selftest:
+        return _selftest(cfg)
+
+    LOG.info(
+        "启动：device=%s board=%s mode=%s paho=%s python=%s",
+        cfg.device_id, cfg.board_url, cfg.push_mode,
+        "yes" if mqtt is not None else "no",
+        ".".join(map(str, sys.version_info[:3])),
+    )
+    LOG.info("日志文件：%s", LOG_FILE)
 
     agent = Agent(cfg)
     # Ctrl+C 与「停止任务」都走同一条退出路径，保证 offline 发得出去

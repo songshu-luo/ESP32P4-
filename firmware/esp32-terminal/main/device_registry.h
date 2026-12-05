@@ -35,6 +35,7 @@
 #define DEVICE_REGISTRY_MAX_DEVICES (TERMINAL_MAX_DEVICES)
 #define DEVICE_REGISTRY_ID_LEN      (32)   /*!< 协议：device_id ≤ 32 字节 */
 #define DEVICE_REGISTRY_NAME_LEN    (24)
+#define DEVICE_REGISTRY_MAC_LEN     (18)   /*!< "aa:bb:cc:dd:ee:ff" + NUL（17+1） */
 
 /* 设备类型编码：与 NVS `dev` 的 ty{i} 一一对应，改动需同步 device_store.c */
 #define DEVICE_REG_TYPE_WIN         (0)
@@ -50,6 +51,7 @@
 typedef struct {
     char id[DEVICE_REGISTRY_ID_LEN];     /*!< 协议键，来自主题 */
     char name[DEVICE_REGISTRY_NAME_LEN]; /*!< 中文显示名；空串表示未知设备，UI 直接显示 id */
+    char mac[DEVICE_REGISTRY_MAC_LEN];   /*!< B4b：小写冒号分隔；空串 = 老记录还没补录 */
     bool enabled;                        /*!< 运行时启用状态（PATCH 只改这里，不写 NVS） */
     bool enabled_default;                /*!< 上电默认值，来自 device_display.h 的 enabled */
     uint8_t type;                        /*!< DEVICE_REG_TYPE_*，NVS ty{i} */
@@ -126,10 +128,28 @@ int device_registry_slot_free(void);
  * 只做数据写入，不做 token / NVS / pending 判定。槽位已被另一台设备占用时
  * 返回 ESP_ERR_INVALID_STATE；重复写入同一 id 视为幂等更新（刷新名字/类型/状态）。
  *
+ * @param mac    小写冒号分隔的 6 段 MAC，或 NULL/空串（老设备没有 MAC）
  * @param state  DEVICE_REG_STATE_ACTIVE 或 DEVICE_REG_STATE_PENDING
  */
 esp_err_t device_registry_add(int slot, const char *id, const char *name,
-                              uint8_t type, uint8_t state);
+                              const char *mac, uint8_t type, uint8_t state);
+
+/**
+ * @brief 补录/改写 MAC（B4b：只改内存，落盘由调用方负责）
+ *
+ * @param mac  小写冒号分隔的 6 段；传 NULL 或空串表示清空
+ * @return 槽位为空 / 越界时 ESP_ERR_INVALID_ARG
+ */
+esp_err_t device_registry_set_mac(int slot, const char *mac);
+
+/**
+ * @brief 按 MAC 找槽位（忽略大小写与分隔符写法）
+ *
+ * @return 命中的槽位号；没命中 / 参数非法返回 -1
+ *
+ * 只比较 17 字符的规范串，调用方需先把 MAC 归一成 "aa:bb:..." 小写。
+ */
+int device_registry_slot_by_mac(const char *mac);
 
 /** 清空该槽（id/name/type/reg_state 归零，enabled 回到 true），并收缩计数 */
 esp_err_t device_registry_remove(int slot);

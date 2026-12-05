@@ -1,88 +1,133 @@
-# Windows 指标 Agent（S4-a）
+# Windows 指标 Agent（纯 HTTP + device token）
 
-把本机（Windows 11，`device_id = windows-main`）的 CPU / 内存 / 磁盘 / 运行时长
-发布到泰山派 Hub，ESP32 终端从 `hub/v1/devices/windows-main/*` 读取。
-
-协议见 [`protocol/topics-v1.md`](../../protocol/topics-v1.md)，与泰山派 Agent 完全一致：
+把本机（Windows 11）的 CPU / 内存 / 磁盘 / 运行时长，直接 `POST` 到
+ESP32 终端的 `/api/v1/ingest`，不需要 Hub、不需要 MQTT、不需要装 Python。
 
 | 项目 | 值 |
 | --- | --- |
-| status 主题 | `hub/v1/devices/windows-main/status`，retained，5 s 一帧，`valid_for_seconds=15` |
-| metrics 主题 | `hub/v1/devices/windows-main/metrics`，不 retained，2 s 一帧，`valid_for_seconds=8` |
-| LWT | status 主题上 `state=offline`，retained |
-| 正常退出 | 显式补发 `state=offline`（任务计划程序停止属于正常断开，LWT 不会触发） |
+| 传输 | HTTP `POST {BOARD_URL}/api/v1/ingest` |
+| 鉴权 | `Authorization: Bearer <TOKEN>`（32 位 hex 设备 token） |
+| status | 5 s 一帧，`valid_for_seconds=15`，`payload.state=online` |
+| metrics | 2 s 一帧，`valid_for_seconds=8` |
+| 限流 | 板子单设备 2 req/s；连续收到 2 帧才算 online |
+| 离线 | 正常退出补发 `state=offline`；异常退出靠 `valid_for_seconds` 过期 |
+| 日志 | `C:\ProgramData\SmartTerminal\logs\agent.log`（5 MB × 3 轮转，UTF-8） |
 
-## 依赖
+帧内容与采集节奏和 `protocol/topics-v1.md` 保持一致，只是把 MQTT 发布换成了
+HTTP POST。`common/sender.py` 负责组外层信封、限流间隔、失败退避（1→2→4→8→16→30 s）、
+429/403/401 处理与单槽保最新帧。
 
-- Python 3.11（本机已验证 3.11.9）
-- `paho-mqtt`（本机已验证 2.2.0）
-- **不需要 psutil**：全部指标用 `ctypes` 调 Win32 API，见 `metrics.py` 顶部说明
+## 一条命令安装
+
+把 `install-windows.ps1` 和单文件 exe（`SmartTerminalAgent.exe`）放在同一个目录，
+用**管理员** PowerShell 执行：
+
+```powershell
+.\install-windows.ps1 -Board http://192.168.0.100 -Id windows-a1b2c3 -Token 0123456789abcdef0123456789abcdef
+```
+
+脚本会：
+
+1. 把 exe 拷到 `C:\ProgramData\SmartTerminal\`；
+2. 生成 `C:\ProgramData\SmartTerminal\agent.env`（UTF-8 无 BOM、LF，三行 `KEY=VALUE`）；
+3. 用 `icacls` 只给 `SYSTEM` 和 `Administrators` 完全控制，去掉继承的用户权限；
+4. 注册**开机计划任务** `SmartTerminalAgent`（`/SC ONSTART /RU SYSTEM`），
+   先 `/Delete /F` 再 `/Create /F`，可反复执行；
+5. `schtasks /Run` 立即启动，并打印 `/Query /V /FO LIST` 与 `LastTaskResult`。
+
+结束后应看到「已启动，约 2 秒后板子上应出现该设备」。
+
+> **注意：这是任务计划程序里的计划任务，不是 Windows 服务。**
+> `services.msc` 里看不到它。查看/操作请用：
+>
+> ```powershell
+> schtasks /Query /TN SmartTerminalAgent /V /FO LIST
+> schtasks /Run   /TN SmartTerminalAgent
+> schtasks /End   /TN SmartTerminalAgent
+> ```
+
+手工排障（不装任务，前台跑一帧）：
+
+```powershell
+C:\ProgramData\SmartTerminal\SmartTerminalAgent.exe `
+    --config C:\ProgramData\SmartTerminal\agent.env --selftest
+```
+
+`--selftest` 只发一帧 status 和一帧 metrics，打印 HTTP 状态码与响应体前 200 字符。
+两帧都 2xx 退出 0，否则退出 3。注意：`403 {"error":"pending"}` 表示板子已收到、
+但设备还没激活（连续 2 帧 online 后才生效），首装时看到它属于正常；退出码会是 3。
+`409 slots_full` / `429` 稍等重试即可。
+
+## 配置
+
+正式文件：`C:\ProgramData\SmartTerminal\agent.env`
+
+```ini
+BOARD_URL=http://192.168.0.100
+DEVICE_ID=windows-a1b2c3
+TOKEN=0123456789abcdef0123456789abcdef
+```
+
+三项都必填，缺任一项进程以退出码 2 结束，并在 stderr / 日志里写明缺哪个键、
+应写进哪个文件。查找顺序（后者覆盖前者）：
+
+1. 脚本同目录 `agent.env`（开发调试）
+2. 旧路径 `%ProgramData%\taishan-hub\windows-agent.env`（兼容旧部署）
+3. `%ProgramData%\SmartTerminal\agent.env`（正式）
+4. 环境变量 `SMART_TERMINAL_BOARD` / `SMART_TERMINAL_ID` / `SMART_TERMINAL_TOKEN`
+   （旧名 `PUSH_TARGET` / `WINDOWS_DEVICE_ID` / `DEVICE_TOKEN` 也认）
+5. 命令行 `--board` / `--id` / `--token`（优先级最高）
+
+`--config PATH` 可只读指定文件。`PUSH_MODE` 默认 `http`，只有老部署需要
+`mqtt` / `both` 时才写；`MOSQUITTO_HOST` / `WINDOWS_AGENT_USER` /
+`WINDOWS_AGENT_PASS` 现在都是可选项，纯 HTTP 部署不用配。
+
+## 卸载
+
+```powershell
+.\uninstall-windows.ps1            # 停任务、删程序与日志，保留 agent.env（含 token）
+.\uninstall-windows.ps1 -PurgeToken  # 连 agent.env / 设备 token 一起删
+```
+
+脚本先 `schtasks /End` 再 `/Delete /F`（任务不存在也继续），然后清理
+`C:\ProgramData\SmartTerminal\`。
+
+## SD 卡分发（8.3 短名）
+
+板子的 FATFS **没开长文件名**，卡上的文件名必须是 8.3 短名：
+
+| 卡上文件 | 来源 | 说明 |
+| --- | --- | --- |
+| `<盘>:\agent\sta.exe` | `dist\agent\SmartTerminalAgent.exe` | 单文件 exe |
+| `<盘>:\agent\inst.ps1` | `install-windows.ps1` | 安装 |
+| `<盘>:\agent\uninst.ps1` | `uninstall-windows.ps1` | 卸载 |
+
+```powershell
+.\push-agent-to-sd.ps1 -Drive E:
+```
+
+脚本会逐个打印字节数（用来和 `GET /agent/sta.exe` 的 `Content-Length` 对账），
+并对每个文件名做 8.3 校验。到了目标机，进入卡上的 `agent` 目录执行：
+
+```powershell
+.\inst.ps1 -Board http://192.168.0.100 -Id windows-a1b2c3 -Token <32hex>
+```
 
 ## 文件
 
 | 文件 | 作用 |
 | --- | --- |
-| `windows_agent.py` | 主循环、MQTT、LWT、信封构造 |
+| `windows_agent.py` | 主循环、信封构造、日志、`--selftest` |
 | `metrics.py` | ctypes 采集（`GetSystemTimes` / `GlobalMemoryStatusEx` / `GetDiskFreeSpaceExW`） |
-| `config.py` | 读 `%ProgramData%\taishan-hub\windows-agent.env` |
-| `../common/sender.py` | 双发通道（MQTT 回调 + HTTP worker）；部署时拷到脚本同级的 `common\` |
-| `windows-agent.env.example` | 配置模板（真实密码不在此文件） |
-| `install-windows.ps1` | 生成配置、注册开机启动任务 |
+| `config.py` | 三要素配置加载（含旧键名兼容） |
+| `../common/sender.py` | HTTP 组帧与发送 worker（协议已验收，不改） |
+| `windows-agent.env.example` | 配置示例 |
+| `install-windows.ps1` | 一条命令安装（拷贝 exe、写 env、ACL、建计划任务） |
+| `uninstall-windows.ps1` | 卸载 |
+| `push-agent-to-sd.ps1` | 推 exe 与脚本到 SD 卡，8.3 短名 |
 
-## 手动跑通
-
-```powershell
-cd <仓库>\agents\windows
-python windows_agent.py
-```
-
-期望日志：
-
-```
-启动：device=windows-main broker=192.168.0.156:1883 python=3.11.9
-已连接 192.168.0.156:1883
-```
-
-验证收到数据（在泰山派上执行）：
-
-```bash
-mosquitto_sub -h 127.0.0.1 -u <ops 账号> -P <ops 密码> -t 'hub/v1/devices/windows-main/#' -v
-```
-
-## 双发配置（批次 C）
-
-Agent 现在同时走 MQTT 和 HTTP，任意一路断了另一路还在。三个新键写在
-`%ProgramData%\taishan-hub\windows-agent.env`：
-
-| 键 | 取值 | 说明 |
-| --- | --- | --- |
-| `PUSH_MODE` | `mqtt` / `http` / `both` | 默认 `both`；老部署没写这个键也能跑 |
-| `PUSH_TARGET` | `http://192.168.0.100` | ESP32 的 base URL，路径固定 `/api/v1/ingest` |
-| `DEVICE_TOKEN` | 32 hex | 固件 `/api/v1/ingest` 的 Bearer token，**不写进仓库** |
-
-```
-PUSH_MODE=both
-PUSH_TARGET=http://192.168.0.100
-DEVICE_TOKEN=<向部署者索取>
-```
-
-降级行为：`PUSH_MODE` 含 `http` 但 `DEVICE_TOKEN` 为空（或 `PUSH_TARGET` 非法）时，
-Agent **不会起不来**，只打一条 `未配置 DEVICE_TOKEN，降级为纯 MQTT` 的 ERROR，
-然后按纯 MQTT 继续跑。`PUSH_MODE` 写了三个取值以外的东西则直接 `ConfigError`，
-进程以退出码 2 结束。
-
-日志里怎么看走的哪一路：
-
-```
-HTTP 双发已启用：mode=both target=http://192.168.0.100 platform=windows boot_id=a1b2c3d4e5f6
-HTTP 汇总：ok=120 fail=0 drop_local=3 drop_big=0 当前退避=1.0s     ← 每 60 s 一行
-HTTP 401：DEVICE_TOKEN 无效，保留最新帧，30 s 后重试
-HTTP 已恢复（status 帧送达）
-```
-
-只看到 `HTTP 双发未启用：mode=mqtt` 就说明 HTTP 分支没开。`drop_local` 涨说明
-HTTP 发得比采集慢（正常只在断网时出现）；`drop_big` 涨说明单帧超过固件的
-8 KiB 上限，那是采集端字段膨胀，需要减字段而不是调超时。
+运行时**不需要 Python**：交付物是单文件 exe。源码运行才需要 Python 3.11；
+`paho-mqtt` 是可选的（只影响是否同时走 MQTT，纯 HTTP 不装也能跑）。
 
 ## 字段约定（哪些是 null）
 
@@ -105,14 +150,17 @@ HTTP 发得比采集慢（正常只在断网时出现）；`drop_big` 涨说明�
 **不用 `w32tm /query /status`**：它的输出随系统语言变化，中文系统上是
 本地化文本，解析必错（本项目踩过）。
 
-## 开机自启（先手动跑通再做）
+## 日志里怎么看
 
-见 `install-windows.ps1`。安装后任务名 `TaishanHubWindowsAgent`：
-
-```powershell
-schtasks /Query /TN TaishanHubWindowsAgent /V /FO LIST   # 查看
-schtasks /Run   /TN TaishanHubWindowsAgent               # 立即启动
-schtasks /End   /TN TaishanHubWindowsAgent               # 停止（会发 offline）
+```
+启动：device=windows-a1b2c3 board=http://192.168.0.100 mode=http paho=no python=3.11.9
+HTTP 双发已启用：mode=http target=http://192.168.0.100 platform=windows boot_id=a1b2c3d4e5f6
+HTTP 汇总：ok=120 fail=0 drop_local=3 drop_big=0 当前退避=1.0s     ← 每 60 s 一行
+HTTP 401：DEVICE_TOKEN 无效，保留最新帧，30 s 后重试
+HTTP 403：设备未登记或已禁用，保留最新帧，30 s 后重试
+HTTP 429：被固件限流，N s 后重试
+HTTP 已恢复（status 帧送达）
 ```
 
-日志：`%ProgramData%\taishan-hub\logs\windows-agent.log`（1 MB × 3 轮转）
+`drop_local` 涨说明 HTTP 发得比采集慢（正常只在断网时出现）；`drop_big` 涨说明
+单帧超过固件的 8 KiB 上限，那是采集端字段膨胀，需要减字段而不是调超时。

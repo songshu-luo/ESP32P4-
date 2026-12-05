@@ -6,6 +6,12 @@
  *   - id{i}  ：str，槽位 i 的 device_id
  *   - nm{i}  ：str，槽位 i 的中文显示名
  *   - ty{i}  ：u8，槽位 i 的 type（0=win,1=linux,2=cloud,3=unknown）
+ *   - mc{i}  ：str，槽位 i 的 MAC（B4b，17 字符小写冒号分隔；老记录读不到就是空串）
+ *
+ * 兼容性（B4b）：
+ *   - 新固件读老 NVS：`mc{i}` 不存在 → 按空串，不告警、不清表；
+ *   - 老固件读新 NVS：多余的 `mc{i}` 被忽略，可双向回退；
+ *   - `enabled` 从不入库（D13），`save_all` 也不会顺手把它写进去。
  *
  * 约定：
  *   - **只持久化 active 设备**；pending 是易失态，绝不落盘。
@@ -31,6 +37,7 @@ typedef struct {
     int     slot;
     char    id[DEVICE_REGISTRY_ID_LEN];
     char    name[DEVICE_REGISTRY_NAME_LEN];
+    char    mac[DEVICE_REGISTRY_MAC_LEN];   /*!< 空串 = 没录过（老记录） */
     uint8_t type;
 } device_store_entry_t;
 
@@ -51,7 +58,7 @@ int device_store_load(device_store_entry_t *out, int max);
 /**
  * @brief 把整张 active 槽位表覆盖写入 `dev`，并置 `inited=1`
  *
- * 未出现在 entries 里的槽位会被 erase（id/nm/ty），保证删除后重启不复活。
- * 空名字 / unknown 类型照常写入，读回来语义一致。
+ * 未出现在 entries 里的槽位会被 erase（id/nm/ty/mc），保证删除后重启不复活。
+ * 空名字 / unknown 类型 / 空 MAC 照常写入，读回来语义一致。
  */
 esp_err_t device_store_save_all(const device_store_entry_t *entries, int count);

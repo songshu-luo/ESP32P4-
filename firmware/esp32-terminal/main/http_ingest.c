@@ -421,6 +421,8 @@ static void add_device(cJSON *devices, int slot)
 
     cJSON_AddStringToObject(dev, "id", entry.id);
     cJSON_AddStringToObject(dev, "name", entry.name);
+    /* B4b：老记录没有 MAC 时给空串（不是 null），APP 侧判断简单 */
+    cJSON_AddStringToObject(dev, "mac", entry.mac);
     cJSON_AddBoolToObject(dev, "enabled",
                           device_registry_is_enabled(slot));
     cJSON_AddStringToObject(dev, "source", source_name());
@@ -493,7 +495,17 @@ static esp_err_t devices_handler(httpd_req_t *req)
     return send_json(req, "200 OK", root);
 }
 
-/* ------------------------------------------------------------ PATCH 启停 */
+/* ------------------------------------------------------------ PATCH 启停 / 补 MAC */
+
+/* parse_mac 定义在本文件后半段，这里先声明（B4b 起 PATCH 也要用它） */
+static bool parse_mac(const char *text, uint8_t out[6]);
+
+/** 6 字节 → 小写冒号分隔规范串（B4b-D01）；out 至少 18 字节 */
+static void format_mac(const uint8_t in[6], char out[DEVICE_REGISTRY_MAC_LEN])
+{
+    snprintf(out, DEVICE_REGISTRY_MAC_LEN, "%02x:%02x:%02x:%02x:%02x:%02x",
+             in[0], in[1], in[2], in[3], in[4], in[5]);
+}
 
 static esp_err_t devices_patch_handler(httpd_req_t *req)
 {
@@ -537,7 +549,9 @@ static esp_err_t devices_patch_handler(httpd_req_t *req)
         }
     }
 
-    /* body 只认 {"enabled": true|false}，其余字段出现即 400 bad_body */
+    /* body 只认 enabled / mac；出现别的字段即 400 bad_body（沿用 M1 的严格语义）。
+     * B4b-D12：**先解析+校验全部字段，全部通过后再改内存**。
+     * 任一字段不合法就立刻返回，registry 一个字节都不动。 */
     if (req->content_len == 0 || req->content_len > INGEST_BODY_MAX) {
         return send_error(req, "400 Bad Request", "bad_body");
     }
@@ -551,27 +565,99 @@ static esp_err_t devices_patch_handler(httpd_req_t *req)
         return send_error(req, "400 Bad Request", "bad_body");
     }
 
+    bool has_enabled = false;
     bool enabled = false;
-    bool ok = false;
-    const int n = cJSON_GetArraySize(root);
-    if (cJSON_IsObject(root) && n == 1) {
-        const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "enabled");
-        if (cJSON_IsBool(item)) {
-            enabled = cJSON_IsTrue(item);
-            ok = true;
+    bool has_mac = false;
+    char mac_str[DEVICE_REGISTRY_MAC_LEN];
+    mac_str[0] = '\0';
+
+    bool bad_body = !cJSON_IsObject(root);
+    bool bad_mac = false;
+    if (!bad_body) {
+        for (const cJSON *item = root->child; item != NULL; item = item->next) {
+            if (item->string == NULL) {
+                bad_body = true;
+                break;
+            }
+            if (strcmp(item->string, "enabled") == 0) {
+                if (!cJSON_IsBool(item)) {
+                    bad_body = true;
+                    break;
+                }
+                enabled = cJSON_IsTrue(item);
+                has_enabled = true;
+            } else if (strcmp(item->string, "mac") == 0) {
+                uint8_t bytes[6];
+                if (!cJSON_IsString(item) || item->valuestring == NULL) {
+                    bad_mac = true;
+                    break;
+                }
+                /* 空串 = 主动清掉已录的 MAC（录错了能改回来） */
+                if (item->valuestring[0] == '\0') {
+                    mac_str[0] = '\0';
+                    has_mac = true;
+                    continue;
+                }
+                if (!parse_mac(item->valuestring, bytes)) {
+                    bad_mac = true;
+                    break;
+                }
+                format_mac(bytes, mac_str);
+                has_mac = true;
+            } else {
+                bad_body = true;
+                break;
+            }
         }
     }
     cJSON_Delete(root);
 
-    if (!ok) {
+    if (bad_mac) {
+        return send_error(req, "400 Bad Request", "bad_mac");
+    }
+    if (bad_body || (!has_enabled && !has_mac)) {
         return send_error(req, "400 Bad Request", "bad_body");
     }
 
-    /* 只改内存，绝不写 NVS（D17） */
-    if (device_registry_set_enabled(slot, enabled) != ESP_OK) {
-        return send_error(req, "404 Not Found", "unknown_device");
+    /* mac 查重：已被**别的**槽位占用就 409，此时内存仍然没动（D12）。
+     * 空串是「清除」，不参与查重。 */
+    if (has_mac && mac_str[0] != '\0') {
+        const int owner = device_registry_slot_by_mac(mac_str);
+        if (owner >= 0 && owner != slot) {
+            return send_error(req, "409 Conflict", "mac_in_use");
+        }
     }
-    device_status_on_disable(slot, !enabled);
+
+    /* ---- 校验全部通过，开始写入 ---- */
+    device_registry_entry_t before;
+    device_registry_get(slot, &before);
+
+    if (has_mac) {
+        if (device_registry_set_mac(slot, mac_str) != ESP_OK) {
+            return send_error(req, "500 Internal Server Error", "internal");
+        }
+    }
+    if (has_enabled) {
+        if (device_registry_set_enabled(slot, enabled) != ESP_OK) {
+            /* 回滚刚写的 mac，别留半套 */
+            if (has_mac) {
+                (void)device_registry_set_mac(slot, before.mac);
+            }
+            return send_error(req, "404 Not Found", "unknown_device");
+        }
+        device_status_on_disable(slot, !enabled);
+    }
+
+    /* mac 要落 NVS（enabled 不落，D13）。落盘失败回滚内存并 500，
+     * 避免「界面显示已补录、重启就没了」。 */
+    if (has_mac) {
+        const esp_err_t err = device_pending_persist_active_table();
+        if (err != ESP_OK) {
+            (void)device_registry_set_mac(slot, before.mac);
+            ESP_LOGW(TAG, "PATCH mac persist failed: %s", esp_err_to_name(err));
+            return send_error(req, "500 Internal Server Error", "persist_failed");
+        }
+    }
 
     device_registry_entry_t entry;
     device_registry_get(slot, &entry);
@@ -582,7 +668,12 @@ static esp_err_t devices_patch_handler(httpd_req_t *req)
     }
     cJSON_AddBoolToObject(resp, "ok", true);
     cJSON_AddStringToObject(resp, "id", entry.id);
-    cJSON_AddBoolToObject(resp, "enabled", enabled);
+    if (has_enabled) {
+        cJSON_AddBoolToObject(resp, "enabled", enabled);
+    }
+    if (has_mac) {
+        cJSON_AddStringToObject(resp, "mac", entry.mac);
+    }
     return send_json(req, "200 OK", resp);
 }
 
@@ -714,6 +805,9 @@ static esp_err_t devices_create_handler(httpd_req_t *req)
         cJSON_Delete(root);
         return send_error(req, "400 Bad Request", "bad_mac");
     }
+    /* B4b：顺手留一份规范串，登记时一起存进 registry / NVS */
+    char mac_str[DEVICE_REGISTRY_MAC_LEN];
+    format_mac(mac, mac_str);
 
     /* type：必填、只收 windows / linux */
     const cJSON *type_item = cJSON_GetObjectItemCaseSensitive(root, "type");
@@ -785,7 +879,7 @@ static esp_err_t devices_create_handler(httpd_req_t *req)
                 return send_error(req, "409 Conflict", "pending_busy");
             }
             /* 重试可能带了新名字 / 新类型：同步回槽位，确认后 GET 才是最新的 */
-            (void)device_registry_add(existing, e.id, name, type,
+            (void)device_registry_add(existing, e.id, name, mac_str, type,
                                       DEVICE_REG_STATE_PENDING);
 
             char token[33];
@@ -817,7 +911,7 @@ static esp_err_t devices_create_handler(httpd_req_t *req)
      * 只是不弹窗、立即确认。复用一套代码是为了 token / NVS / 回滚语义一致。 */
     const bool need_confirm = device_pending_require_confirm();
 
-    esp_err_t err = device_registry_add(slot, device_id, name, type,
+    esp_err_t err = device_registry_add(slot, device_id, name, mac_str, type,
                                         DEVICE_REG_STATE_PENDING);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "add '%s' to slot %d failed: %s", device_id, slot,
