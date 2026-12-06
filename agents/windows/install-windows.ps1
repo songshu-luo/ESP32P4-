@@ -100,8 +100,11 @@ Write-Host "安装到：$InstallDir" -ForegroundColor Cyan
 # ---------------------------------------------------------------- 停旧任务
 
 # 幂等：旧任务可能不存在，也可能正占着 exe 不让我们覆盖。
+$savedEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'   # native stderr 在 Stop 下会被当成终止错误
 & schtasks.exe /End /TN $TaskName 2>$null | Out-Null
 & schtasks.exe /Delete /TN $TaskName /F 2>$null | Out-Null
+$ErrorActionPreference = $savedEap
 Start-Sleep -Milliseconds 500
 
 # ---------------------------------------------------------------- 拷文件
