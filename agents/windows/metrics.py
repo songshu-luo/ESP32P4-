@@ -407,24 +407,28 @@ def _run_powershell(script: str, timeout: float = 8.0) -> Optional[str]:
     return proc.stdout
 
 
-def _run_powershell_bytes(script: str, timeout: float) -> Optional[bytes]:
+def _run_powershell_bytes(script: str, timeout: float) -> bytes:
     """先拿原始字节，由调用方决定编码。
 
     带 CREATE_NO_WINDOW 时不一定有控制台，脚本里设置 [Console]::OutputEncoding
     可能失败；此时 PowerShell 按 OEM 代码页（中文机器是 GBK）输出。
     解码时先按 UTF-8 严格解，失败再按 OEM 解，两条路都能拿到正确文本。
+
+    路径必须用 _powershell_exe() 的绝对路径：计划任务的 SYSTEM 环境 PATH
+    很精简，相对名 "powershell.exe" 会直接 FileNotFoundError（B4b 现场）。
+
+    启动失败 / 超时不在这里吞掉（OSError / TimeoutExpired 原样抛出），
+    由 _read_net_raw() 转成能看懂的日志；退出码非 0 或无输出带证据抛出。
     """
-    try:
-        proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive",
-             "-ExecutionPolicy", "Bypass", "-Command", script],
-            capture_output=True, timeout=timeout, check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    proc = subprocess.run(
+        [_powershell_exe(), "-NoProfile", "-NonInteractive",
+         "-ExecutionPolicy", "Bypass", "-Command", script],
+        capture_output=True, timeout=timeout, check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
     if proc.returncode != 0 or not proc.stdout.strip():
-        return None
+        raise RuntimeError(
+            f"PowerShell 退出码 {proc.returncode}、输出 {len(proc.stdout)} B")
     return proc.stdout
 
 
@@ -553,14 +557,24 @@ def _warn_net_once(exc: BaseException) -> None:
     if _NET_WARNED:
         return
     _NET_WARNED = True
-    LOG.warning("网卡指标采集失败，本轮 interfaces 为空（恢复前不再重复记录）：%s", exc)
+    LOG.warning(
+        "网卡指标采集失败，本轮 interfaces 置空、设备网卡显示为 0"
+        "（恢复前不再重复记录）：%s", exc)
 
 
 def _read_net_raw() -> dict[str, object]:
-    """跑一次 PowerShell；超时 / 无输出 / JSON 不合法都抛异常，由上层降级。"""
-    raw = _run_powershell_bytes(_PS_NET, timeout=20.0)
-    if raw is None:
-        raise RuntimeError("PowerShell 超时、退出码非 0 或没有输出")
+    """跑一次 PowerShell；启动失败 / 超时 / 无输出 / JSON 不合法都抛异常，由上层降级。
+
+    三种失败要能一眼分清：起不来（PATH / 权限）、跑太久、跑完没结果。
+    旧版统一报「超时、退出码非 0 或没有输出」，SYSTEM 计划任务里实际是
+    起不来，日志误导了很久（B4b-patch）。
+    """
+    try:
+        raw = _run_powershell_bytes(_PS_NET, timeout=20.0)
+    except OSError as exc:
+        raise RuntimeError(f"起不来 PowerShell：{exc!r}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"PowerShell 超时：{exc!r}") from exc
     data = json.loads(_decode_powershell_output(raw))
     if not isinstance(data, dict):
         raise ValueError("PowerShell 输出不是 JSON 对象")
