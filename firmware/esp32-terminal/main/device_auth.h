@@ -42,7 +42,8 @@ bool device_auth_device_ready(int slot);
 /**
  * @brief 校验 admin token
  *
- * token 为 NULL 或长度 ≠ 32 直接按失败处理（并计入失败次数）。
+ * 接受旧 32 位十六进制 admin token，或由它稳定派生的 6 位数字 PIN。
+ * token 为 NULL 或长度不是 32 / 6 直接按失败处理（并计入失败次数）。
  * 锁定期内恒返回 false。成功时清零 admin 类失败计数。
  */
 bool device_auth_check_admin(const char *token);
@@ -95,3 +96,14 @@ esp_err_t device_auth_clear_device_token(int slot);
  *         参数非法返回 ESP_ERR_INVALID_ARG（此时 out 不做任何写入）
  */
 esp_err_t device_auth_copy_admin_token(char *out, size_t out_len);
+
+/**
+ * @brief 复制 admin 接入码的 6 位数字 PIN（由 admin token 派生，仅供屏幕显示）
+ *
+ * @param out     输出缓冲，成功时写入 6 位数字 + '\0'
+ * @param out_len 缓冲长度，必须 ≥ 7
+ *
+ * @return ESP_OK 成功；未配置/NVS 未就绪返回 ESP_ERR_NOT_FOUND；
+ *         参数非法返回 ESP_ERR_INVALID_ARG
+ */
+esp_err_t device_auth_copy_admin_pin(char *out, size_t out_len);

@@ -47,6 +47,8 @@ static const char *TAG = "dev_auth";
 #define AUTH_NAMESPACE      "auth"
 #define AUTH_KEY_ADMIN      "admin"
 #define AUTH_TOKEN_LEN      (32)                  /*!< 固定 32 个十六进制字符 */
+#define AUTH_PIN_LEN        (6)
+#define AUTH_PIN_MOD        (1000000u)
 #define AUTH_SLOTS          (TERMINAL_MAX_DEVICES) /*!< d0..d3，对应白名单槽位 0-3 */
 
 #define AUTH_MAX_FAILURES   (10)                  /*!< 连续失败次数上限 */
@@ -117,6 +119,50 @@ static bool token_equal_const_time(const char *stored, const char *given)
         diff |= (uint8_t)(lower_hex(stored[i]) ^ lower_hex(given[i]));
     }
     return diff == 0;
+}
+
+/* Stable 6-digit PIN derived from the 32 lowercase hex chars of s_admin. */
+static uint32_t admin_pin_value(void)
+{
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < AUTH_TOKEN_LEN; i++) {
+        h ^= (uint8_t)lower_hex(s_admin[i]);
+        h *= 16777619u;
+    }
+    return h % AUTH_PIN_MOD;
+}
+
+/* Write the 6 digits, preserving leading zeroes. Return false if not configured. */
+static bool admin_pin_text(char out[AUTH_PIN_LEN + 1])
+{
+    if (strlen(s_admin) != AUTH_TOKEN_LEN) {
+        return false;
+    }
+    snprintf(out, AUTH_PIN_LEN + 1, "%06u", (unsigned)admin_pin_value());
+    return true;
+}
+
+static bool admin_token_matches(const char *token)
+{
+    if (token == NULL) {
+        return false;
+    }
+    const size_t n = strlen(token);
+    if (n == AUTH_TOKEN_LEN) {
+        return token_equal_const_time(s_admin, token);   /* 旧 32hex 继续可用 */
+    }
+    if (n == AUTH_PIN_LEN) {
+        char expected[AUTH_PIN_LEN + 1];
+        if (!admin_pin_text(expected)) {
+            return false;
+        }
+        uint8_t diff = 0;
+        for (int i = 0; i < AUTH_PIN_LEN; i++) {
+            diff |= (uint8_t)((uint8_t)expected[i] ^ (uint8_t)token[i]);
+        }
+        return diff == 0;
+    }
+    return false;
 }
 
 /** 该类别当前是否处于锁定期（调用方持有 s_lock） */
@@ -315,6 +361,22 @@ esp_err_t device_auth_copy_admin_token(char *out, size_t out_len)
     return ESP_OK;
 }
 
+esp_err_t device_auth_copy_admin_pin(char *out, size_t out_len)
+{
+    if (out == NULL || out_len < (size_t)AUTH_PIN_LEN + 1) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_nvs_ok || s_admin[0] == '\0') {
+        out[0] = '\0';
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (!admin_pin_text(out)) {
+        out[0] = '\0';
+        return ESP_ERR_NOT_FOUND;
+    }
+    return ESP_OK;
+}
+
 bool device_auth_check_admin(const char *token)
 {
     if (s_lock == NULL || !device_auth_admin_ready()) {
@@ -330,7 +392,7 @@ bool device_auth_check_admin(const char *token)
         xSemaphoreGive(s_lock);
         return false;
     }
-    const bool ok = token_equal_const_time(s_admin, token);
+    const bool ok = admin_token_matches(token);
     if (ok) {
         s_admin_class.failures = 0;
     } else {

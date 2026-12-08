@@ -158,7 +158,7 @@ static void confirm_toggle_cb(lv_event_t *e)
     lv_obj_t *btn = lv_event_get_target(e);
     const bool next = !device_pending_require_confirm();
     (void)device_pending_set_require_confirm(next);
-    lv_label_set_text(s_lbl_confirm, next ? "需屏幕确认（开）" : "自动接入（关）");
+    lv_label_set_text(s_lbl_confirm, next ? "需屏幕确认（开）" : "需屏幕确认（关）");
     lv_obj_set_style_border_color(btn, next ? COLOR_OK : COLOR_MUTED, 0);
 }
 
@@ -175,9 +175,9 @@ static void token_close_cb(lv_event_t *e)
     lv_obj_add_flag(s_overlay_token, LV_OBJ_FLAG_HIDDEN);
 }
 
-/* 「显示」：读 admin token 明文并展开弹层。
+/* 「显示」：读 6 位数字接入码并展开弹层。
  *
- * 这是全工程唯一展示 token 的地方；缓冲是栈上的局部数组，用完立即清零，
+ * 这是屏幕展示接入码的地方；缓冲是栈上的局部数组，用完立即清零，
  * 不进日志、不进任何结构体。读不到（未配置）就显示 "--"。 */
 static void token_show_cb(lv_event_t *e)
 {
@@ -185,10 +185,10 @@ static void token_show_cb(lv_event_t *e)
     if (s_overlay_token == NULL || s_lbl_token == NULL) {
         return;
     }
-    char token[33];                      /* 32 hex + '\0' */
-    const esp_err_t err = device_auth_copy_admin_token(token, sizeof(token));
-    lv_label_set_text(s_lbl_token, (err == ESP_OK) ? token : "--");
-    memset(token, 0, sizeof(token));
+    char pin[8];                         /* 6 digits + '\0' */
+    const esp_err_t err = device_auth_copy_admin_pin(pin, sizeof(pin));
+    lv_label_set_text(s_lbl_token, (err == ESP_OK) ? pin : "--");
+    memset(pin, 0, sizeof(pin));
     lv_obj_clear_flag(s_overlay_token, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_overlay_token);
 }
@@ -231,7 +231,7 @@ static void build_confirm_card(lv_obj_t *parent){
     s_lbl_confirm = ui_label(btn, &lv_font_cjk_16, COLOR_TEXT,
                              device_pending_require_confirm()
                                  ? "需屏幕确认（开）"
-                                 : "自动接入（关）");
+                                 : "需屏幕确认（关）");
     lv_obj_center(s_lbl_confirm);
     lv_obj_set_clickable(s_lbl_confirm, false);
 
@@ -263,7 +263,7 @@ static void build_confirm_card(lv_obj_t *parent){
  * 接入码弹层（M2b B2a）
  *
  * 设置页 6 张卡已占满 1024x488，没有空位再加一行，所以做成覆盖全屏的弹层：
- * 卡 F 点「显示」→ 弹层出现（32 位明文）→ 点「确定」关闭。
+ * 卡 F 点「显示」→ 弹层出现（6 位数字）→ 点「确定」关闭。
  * 弹层挂在 lv_layer_top()，不受 tabview 裁剪，切页也在最上层。
  */
 static void build_token_overlay(void)
