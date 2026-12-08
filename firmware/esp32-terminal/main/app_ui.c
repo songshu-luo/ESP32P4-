@@ -722,6 +722,33 @@ static void build_pages(lv_obj_t *scr)
     lv_tabview_set_active(tv, 0, LV_ANIM_OFF);
 }
 
+/**
+ * 从总览页的设备卡跳到监控页并选中该槽位。
+ *
+ * 调用方（卡片点击回调）只在本页内做手势判定；这里再做一次设备状态校验，
+ * 防止「卡片显示时可点、点下去那一刻设备已被删/仍在待确认」的竞态。
+ * 先刷新再切页：切换动画期间监控页显示的数据已经是目标设备的。
+ */
+void app_ui_open_monitor(int slot)
+{
+    if (slot < 0 || slot >= DEVICE_REGISTRY_MAX_DEVICES) {
+        return;
+    }
+    if (s_pages_tv == NULL) {
+        return;
+    }
+
+    device_registry_entry_t entry;
+    device_registry_get(slot, &entry);
+    if (entry.id[0] == '\0' || entry.reg_state != DEVICE_REG_STATE_ACTIVE) {
+        return;
+    }
+
+    s_mon_slot = slot;
+    ui_page_monitor_refresh();
+    lv_tabview_set_active(s_pages_tv, 1, LV_ANIM_ON);
+}
+
 /* ---------------------------------------------------------------- 在线状态灯 */
 
 /**

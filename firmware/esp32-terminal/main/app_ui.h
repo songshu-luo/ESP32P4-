@@ -18,6 +18,9 @@ void app_ui_build(lv_display_t *disp);
  */
 uint32_t app_ui_frame_count(void);
 
+/** 从总览页跳到监控页并选中指定槽位。调用前必须已持有 LVGL 锁。 */
+void app_ui_open_monitor(int slot);
+
 /**
  * 背景图解码完成（background_init）之后调用一次：把图挂到 app_ui_build()
  * 已建好的全屏背景层上。SD 挂载在 UI 建好之后才完成，所以需要这一次补挂。

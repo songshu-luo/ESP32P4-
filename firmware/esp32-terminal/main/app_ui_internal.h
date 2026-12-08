@@ -160,3 +160,6 @@ void ui_page_overview_build(lv_obj_t *page);
 void ui_page_monitor_build(lv_obj_t *page);
 void ui_page_settings_build(lv_obj_t *page);
 void ui_page_placeholder_build(lv_obj_t *page, const char *title, const char *note);
+
+/** 立即按当前 s_mon_slot 刷一次监控页。调用者必须已持有 LVGL 锁。 */
+void ui_page_monitor_refresh(void);

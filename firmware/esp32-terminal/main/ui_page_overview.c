@@ -12,6 +12,7 @@
  *   - 说明文字按「等待 Hub 数据 / 数据已过期 / 未上报」区分，绝不把没数据说成 0。
  */
 
+#include "app_ui.h"
 #include "app_ui_internal.h"
 
 #include <stdio.h>
@@ -75,6 +76,111 @@ static const char *state_text(const device_status_t *s, lv_color_t *color)
     }
 }
 
+/* ---------------------------------------------------------------- 设备卡点击 */
+
+/* 短按判据：按下→松手 ≤ 500 ms，且横、纵位移都不超过 14 px。
+ * 拖动让可滚动祖先真正滚动时 LVGL 不发 CLICKED；但「竖直拖没滚动」
+ * 和「长按后松手」LVGL 仍会发 CLICKED，必须自己拦。 */
+#define TAP_MAX_MS      (500)
+#define TAP_MOVE_PX     (14)
+
+/* 每槽一份手势状态。卡片一次性建好、跨轮询常驻，用静态数组即可。 */
+static bool     s_tap_valid[UI_DEVICE_SLOTS];
+static bool     s_tap_suppressed[UI_DEVICE_SLOTS];
+static uint32_t s_tap_start_tick[UI_DEVICE_SLOTS];
+static lv_point_t s_tap_start_point[UI_DEVICE_SLOTS];
+
+/** user_data 存的是 slot + 1（避开 0 槽与 NULL 混淆），取不到返回 -1 */
+static int card_event_slot(lv_event_t *e)
+{
+    const intptr_t raw = (intptr_t)lv_event_get_user_data(e);
+    const int slot = (int)(raw - 1);
+    if (slot < 0 || slot >= UI_DEVICE_SLOTS) {
+        return -1;
+    }
+    return slot;
+}
+
+/** 取当前触点；取不到返回 false，调用方据此决定要不要按位移放弃 */
+static bool card_indev_point(lv_event_t *e, lv_point_t *pt)
+{
+    lv_indev_t *indev = lv_event_get_indev(e);
+    if (indev == NULL) {
+        return false;
+    }
+    lv_indev_get_point(indev, pt);
+    return true;
+}
+
+static void device_card_event_cb(lv_event_t *e)
+{
+    const lv_event_code_t code = lv_event_get_code(e);
+    const int slot = card_event_slot(e);
+    if (slot < 0) {
+        return;
+    }
+
+    if (code == LV_EVENT_PRESSED) {
+        s_tap_valid[slot] = true;
+        s_tap_suppressed[slot] = false;
+        s_tap_start_tick[slot] = lv_tick_get();
+        lv_point_t pt = { 0, 0 };
+        (void)card_indev_point(e, &pt);    /* 取不到触点就记 (0,0)，tick 仍然有效 */
+        s_tap_start_point[slot] = pt;
+        return;
+    }
+
+    if (code == LV_EVENT_LONG_PRESSED) {
+        /* 长按后松手 LVGL 仍会发 CLICKED，这里置位把它按住 */
+        s_tap_suppressed[slot] = true;
+        return;
+    }
+
+    if (code == LV_EVENT_PRESS_LOST) {
+        s_tap_valid[slot] = false;
+        return;
+    }
+
+    if (code != LV_EVENT_CLICKED) {
+        return;
+    }
+
+    if (!s_tap_valid[slot] || s_tap_suppressed[slot]) {
+        s_tap_valid[slot] = false;
+        return;
+    }
+
+    if (lv_tick_elaps(s_tap_start_tick[slot]) > TAP_MAX_MS) {
+        s_tap_valid[slot] = false;
+        return;
+    }
+
+    /* 未触发滚动的拖动（例如竖直拖）LVGL 也会发 CLICKED，用位移兜底。
+     * 拿不到 indev 时不因位移放弃——时长与长按抑制仍然生效。 */
+    lv_point_t now_pt;
+    if (card_indev_point(e, &now_pt)) {
+        const int32_t dx = now_pt.x - s_tap_start_point[slot].x;
+        const int32_t dy = now_pt.y - s_tap_start_point[slot].y;
+        if (dx > TAP_MOVE_PX || dx < -TAP_MOVE_PX ||
+            dy > TAP_MOVE_PX || dy < -TAP_MOVE_PX) {
+            s_tap_valid[slot] = false;
+            return;
+        }
+    }
+
+    /* 只让「已接入且已确认」的设备可跳：空槽、待确认一律 no-op。
+     * 这里再查一次 registry，与 app_ui_open_monitor 内的校验形成双保险。 */
+    device_registry_entry_t entry;
+    device_registry_get(slot, &entry);
+    if (entry.id[0] == '\0' || entry.reg_state != DEVICE_REG_STATE_ACTIVE) {
+        s_tap_valid[slot] = false;
+        return;
+    }
+
+    app_ui_open_monitor(slot);
+    s_tap_valid[slot] = false;
+}
+
 /* ---------------------------------------------------------------- 设备摘要 */
 
 /** 单张设备摘要卡：设备名 + 状态 + CPU 大字 + 内存 + 底部说明 */
@@ -82,6 +188,14 @@ static void create_device_card(lv_obj_t *parent, int slot, int32_t x)
 {
     lv_obj_t *card = ui_card(parent, DEV_CARD_W, DEV_CARD_H);
     lv_obj_set_pos(card, x, DEV_CARD_Y);
+
+    /* 卡片本身可点，点卡内文字时命中测试会落到这张卡上 */
+    lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+    void *slot_tag = (void *)(intptr_t)(slot + 1);
+    lv_obj_add_event_cb(card, device_card_event_cb, LV_EVENT_PRESSED, slot_tag);
+    lv_obj_add_event_cb(card, device_card_event_cb, LV_EVENT_LONG_PRESSED, slot_tag);
+    lv_obj_add_event_cb(card, device_card_event_cb, LV_EVENT_PRESS_LOST, slot_tag);
+    lv_obj_add_event_cb(card, device_card_event_cb, LV_EVENT_CLICKED, slot_tag);
 
     /* 设备名可能是中文显示名，也可能是未登记设备的原始 id（ASCII） */
     s_ctx.lbl_dev_name[slot] = ui_label(card, &lv_font_cjk_20, COLOR_TEXT, "等待设备");

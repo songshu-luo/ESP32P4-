@@ -1312,6 +1312,15 @@ static void monitor_poll_cb(lv_timer_t *timer)
     apply_bottom(&m, fresh);
 }
 
+/**
+ * 立即按当前 s_mon_slot 刷一次监控页（总览页点卡片跳转时用）。
+ * 轮询回调本身一行不改，这里只是给它一个同步入口。
+ */
+void ui_page_monitor_refresh(void)
+{
+    monitor_poll_cb(NULL);
+}
+
 /* ---------------------------------------------------------------- 页面构建 */
 
 void ui_page_monitor_build(lv_obj_t *page)
