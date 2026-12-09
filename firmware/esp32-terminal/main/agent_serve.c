@@ -58,10 +58,14 @@ static esp_err_t agent_tgz_get(httpd_req_t *req)
 /* FATFS 没开长文件名（CONFIG_FATFS_LFN_NONE=y），卡上只能用 8.3 短名，
  * 所以 Windows 安装包叫 sta.exe，不叫 SmartTerminalAgent.exe。 */
 #define SD_AGENT_DIR    "/sdcard/agent"
+#define SD_APP_DIR      "/sdcard/app"
 #define SD_CHUNK_SIZE   (8192)
 #define SD_AGENT_EXE    "sta.exe"
 #define SD_AGENT_INST   "inst.ps1"
 #define SD_AGENT_UNINST "uninst.ps1"
+#define SD_APP_EXE      "studio.exe"
+#define SD_APP_VER      "ver.txt"
+#define SD_APP_NET      "net.txt"
 
 /* B4b-patch：同一时刻只允许一路下载。httpd 是单 worker，检查与置位都在
  * handler 里串行发生，volatile 足够；任务收尾时清位。 */
@@ -182,7 +186,7 @@ static void sd_send_task(void *arg)
     vTaskDelete(NULL);
 }
 
-static esp_err_t sd_send_file(httpd_req_t *req, const char *name,
+static esp_err_t sd_send_file(httpd_req_t *req, const char *dir, const char *name,
                               const char *ctype, const char *filename)
 {
     /* 单飞：第二路下载直接 503，别和第一路抢 FATFS / WiFi 带宽 */
@@ -194,7 +198,7 @@ static esp_err_t sd_send_file(httpd_req_t *req, const char *name,
     }
 
     char path[64];
-    snprintf(path, sizeof(path), "%s/%s", SD_AGENT_DIR, name);
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
 
     FILE *fp = fopen(path, "rb");
     if (fp == NULL) {
@@ -278,20 +282,38 @@ static esp_err_t sd_send_file(httpd_req_t *req, const char *name,
 
 static esp_err_t agent_exe_get(httpd_req_t *req)
 {
-    return sd_send_file(req, SD_AGENT_EXE, "application/octet-stream",
+    return sd_send_file(req, SD_AGENT_DIR, SD_AGENT_EXE, "application/octet-stream",
                         "sta.exe");
 }
 
 static esp_err_t agent_inst_get(httpd_req_t *req)
 {
-    return sd_send_file(req, SD_AGENT_INST, "text/plain; charset=utf-8",
+    return sd_send_file(req, SD_AGENT_DIR, SD_AGENT_INST, "text/plain; charset=utf-8",
                         "inst.ps1");
 }
 
 static esp_err_t agent_uninst_get(httpd_req_t *req)
 {
-    return sd_send_file(req, SD_AGENT_UNINST, "text/plain; charset=utf-8",
+    return sd_send_file(req, SD_AGENT_DIR, SD_AGENT_UNINST, "text/plain; charset=utf-8",
                         "uninst.ps1");
+}
+
+static esp_err_t app_exe_get(httpd_req_t *req)
+{
+    return sd_send_file(req, SD_APP_DIR, SD_APP_EXE, "application/octet-stream",
+                        "studio.exe");
+}
+
+static esp_err_t app_ver_get(httpd_req_t *req)
+{
+    return sd_send_file(req, SD_APP_DIR, SD_APP_VER, "text/plain; charset=utf-8",
+                        "ver.txt");
+}
+
+static esp_err_t app_net_get(httpd_req_t *req)
+{
+    return sd_send_file(req, SD_APP_DIR, SD_APP_NET, "text/plain; charset=utf-8",
+                        "net.txt");
 }
 
 esp_err_t agent_serve_register(httpd_handle_t server)
@@ -353,7 +375,36 @@ esp_err_t agent_serve_register(httpd_handle_t server)
         }
     }
 
-    ESP_LOGI(TAG, "agent assets ready: sh %u B, tgz %u B, sd routes /agent/{sta.exe,inst.ps1,uninst.ps1}",
+    /* B4c-2b：管理端与出厂资料也从 SD 托管，浏览器可先拿 APP 再接入 */
+    httpd_uri_t app_exe_uri = {
+        .uri = "/app/studio.exe",
+        .method = HTTP_GET,
+        .handler = app_exe_get,
+        .user_ctx = NULL,
+    };
+    httpd_uri_t app_ver_uri = {
+        .uri = "/app/ver.txt",
+        .method = HTTP_GET,
+        .handler = app_ver_get,
+        .user_ctx = NULL,
+    };
+    httpd_uri_t app_net_uri = {
+        .uri = "/app/net.txt",
+        .method = HTTP_GET,
+        .handler = app_net_get,
+        .user_ctx = NULL,
+    };
+    const httpd_uri_t *app_uris[] = { &app_exe_uri, &app_ver_uri, &app_net_uri };
+    for (size_t i = 0; i < sizeof(app_uris) / sizeof(app_uris[0]); i++) {
+        err = httpd_register_uri_handler(server, app_uris[i]);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "register %s failed: %s", app_uris[i]->uri,
+                     esp_err_to_name(err));
+            return err;
+        }
+    }
+
+    ESP_LOGI(TAG, "agent assets ready: sh %u B, tgz %u B; sd routes /agent/{sta.exe,inst.ps1,uninst.ps1} /app/{studio.exe,ver.txt,net.txt}",
              (unsigned)(install_sh_end - install_sh_start),
              (unsigned)(agent_tgz_end - agent_tgz_start));
     return ESP_OK;

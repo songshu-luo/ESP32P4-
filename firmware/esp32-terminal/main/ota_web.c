@@ -39,7 +39,7 @@ static volatile bool s_httpd_ready;
 static const char INDEX_HTML[] =
 "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-"<title>ESP32 OTA</title>"
+"<title>Smart Terminal 板子</title>"
 "<style>"
 "body{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;margin:0;padding:24px;background:#10141c;color:#e8edf5}"
 "h1{font-size:22px;margin:0 0 18px}"
@@ -54,7 +54,26 @@ static const char INDEX_HTML[] =
 "font-size:15px;font-weight:600;cursor:pointer;color:#fff;background:#2f81f7}"
 "button.alt{background:#2b3547}button:disabled{opacity:.45;cursor:not-allowed}"
 "pre{white-space:pre-wrap;color:#8fa3bd;font-size:13px;margin:12px 0 0}"
+"a{color:#7fb2ff}.links{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}"
+".links a{color:#0b0f16;background:#7fb2ff;text-decoration:none;padding:10px 14px;"
+"border-radius:9px;font-weight:600}.links a.alt{background:#2b3547;color:#e8edf5}"
+".note{color:#b9c6d8;font-size:13px;margin:10px 0 0;line-height:1.6}"
 "</style></head><body><div class='card'>"
+"<h1>获取软件</h1>"
+"<div class='row'><span class='label'>管理页地址</span>"
+"<span class='value'>用当前浏览器地址即可</span></div>"
+"<div class='row'><span class='label'>固件版本</span><span class='value' id='ver'>-</span></div>"
+"<p class='note'>第一次使用先下载管理端（Windows）。管理端约 42 MB，"
+"下载期间不要关闭页面。被控端按系统下载对应安装文件。</p>"
+"<div class='links'>"
+"<a href='/app/studio.exe'>下载管理端（Windows）</a>"
+"<a class='alt' href='/agent/sta.exe'>Windows agent</a>"
+"<a class='alt' href='/agent/inst.ps1'>Windows 安装脚本</a>"
+"<a class='alt' href='/agent/linux-agent.tar.gz'>Linux agent</a>"
+"<a class='alt' href='/agent/install-linux.sh'>Linux 安装脚本</a>"
+"<a class='alt' href='/app/ver.txt'>版本与哈希</a>"
+"<a class='alt' href='/app/net.txt'>出厂网络参数</a>"
+"</div></div><div class='card' style='margin-top:16px'>"
 "<h1>ESP32 OTA 控制台</h1>"
 "<div class='row'><span class='label'>当前版本</span><span class='value' id='cur'>-</span></div>"
 "<div class='row'><span class='label'>可用版本</span><span class='value' id='avail'>-</span></div>"
@@ -70,6 +89,7 @@ static const char INDEX_HTML[] =
 "function pct(n){return (n||0)+'%'}"
 "async function refresh(){"
 " try{const r=await fetch('/api/status',{cache:'no-store'});const j=await r.json();"
+" $('ver').textContent=j.current_version||'-';"
 " $('cur').textContent=j.current_version||'-';"
 " $('avail').textContent=j.available_version||'-';"
 " $('state').textContent=j.state||'-';"
@@ -184,10 +204,9 @@ static void ota_web_task(void *arg)
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    /* 4 条 OTA URI + 6 条 /api/v1 下（ingest / devices GET+POST /
-     * devices 通配 PATCH+DELETE / logs），M1 把上限提到 20 条留余量
-     * （D01：不新起第二个服务器） */
-    config.max_uri_handlers = 20;
+    /* 4 条 OTA + /api/v1 下 6 条 + /agent 5 条 + /app 3 条，
+     * B4c-2b 把上限提到 24 条留余量（D01：不新起第二个服务器） */
+    config.max_uri_handlers = 24;
     config.stack_size = 5120;
     /* PATCH /api/v1/devices/{id} 必须靠通配匹配；默认的精确匹配会把 "*" 当普通字符。
      * 其余 URI 模板不含通配符，httpd_uri_match_wildcard() 对它们等价于精确匹配。 */
