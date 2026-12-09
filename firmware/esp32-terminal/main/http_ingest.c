@@ -47,6 +47,9 @@ static const char *TAG = "http_api";
 /* 本批 /api/v1/ingest 的 body 上限（D02 / §3.1） */
 #define INGEST_BODY_MAX         (8192)
 
+/* M2c：云服务器由常驻 agent 代发，固定占用 cloud-main 槽位 */
+#define CLOUD_DEVICE_ID         "cloud-main"
+
 /* 单次 httpd_req_recv 的上限，以及整包读取的总超时 */
 #define INGEST_CHUNK_MAX        (4096)
 #define INGEST_RECV_TIMEOUT_US  (10LL * 1000000LL)
@@ -358,6 +361,117 @@ static esp_err_t ingest_handler(httpd_req_t *req)
         cJSON_AddBoolToObject(resp, "dedup", true);
         return send_json(req, "200 OK", resp);
 
+    case INGEST_RC_MISSING_DEVICE:
+        cJSON_Delete(resp);
+        return send_error(req, "400 Bad Request", "missing_device_id");
+    case INGEST_RC_MISSING_BOOT:
+        cJSON_Delete(resp);
+        return send_error(req, "400 Bad Request", "missing_boot_id");
+    case INGEST_RC_MISSING_SEQ:
+        cJSON_Delete(resp);
+        return send_error(req, "400 Bad Request", "missing_seq");
+    case INGEST_RC_INVALID_JSON:
+        cJSON_Delete(resp);
+        return send_error(req, "400 Bad Request", "invalid_json");
+    case INGEST_RC_BAD_METRICS:
+        cJSON_Delete(resp);
+        return send_error(req, "400 Bad Request", "bad_metrics");
+    case INGEST_RC_BAD_STATUS:
+        cJSON_Delete(resp);
+        return send_error(req, "400 Bad Request", "bad_status");
+    case INGEST_RC_UNKNOWN_DEVICE:
+        cJSON_Delete(resp);
+        return send_error(req, "403 Forbidden", "unknown_device");
+    case INGEST_RC_DISABLED:
+        cJSON_Delete(resp);
+        return send_error(req, "403 Forbidden", "disabled");
+    case INGEST_RC_PENDING:
+        cJSON_Delete(resp);
+        return send_error(req, "403 Forbidden", "pending");
+    case INGEST_RC_NOT_READY:
+        cJSON_Delete(resp);
+        return send_error(req, "503 Service Unavailable", "not_ready");
+    case INGEST_RC_INTERNAL:
+    default:
+        cJSON_Delete(resp);
+        return send_error(req, "500 Internal Server Error", "internal");
+    }
+}
+
+/* ------------------------------------------------------------ M2c 云数据代发 */
+
+/**
+ * POST /api/v1/cloud/ingest
+ *
+ * 云服务器由 Windows 常驻 agent 每 5 秒拉取后转发。这里用 admin token 鉴权，
+ * 只接受 device_id=cloud-main 的标准 metrics 帧；鉴权通过后复用现有 ingest 层，
+ * 因此五态、限流、去重、快照逻辑与普通设备完全一致。
+ */
+static esp_err_t cloud_ingest_handler(httpd_req_t *req)
+{
+    if (!device_auth_admin_ready()) {
+        return send_error(req, "503 Service Unavailable", "no_token");
+    }
+
+    char auth_buf[80];
+    char *token = NULL;
+    if (!get_bearer_token(req, auth_buf, sizeof(auth_buf), &token) ||
+        !device_auth_check_admin(token)) {
+        return send_error(req, "401 Unauthorized", "invalid_token");
+    }
+
+    if (req->content_len == 0) {
+        return send_error(req, "400 Bad Request", "empty_body");
+    }
+    if (req->content_len > INGEST_BODY_MAX) {
+        return send_error(req, "413 Content Too Large", "payload_too_large");
+    }
+    if (!rate_allow(&s_global_rate, RATE_GLOBAL_PER_SEC, esp_timer_get_time())) {
+        return send_error(req, "429 Too Many Requests", "rate_limited");
+    }
+
+    const int got = recv_body(req, (char *)s_body, req->content_len);
+    if (got < 0 || (size_t)got != req->content_len) {
+        return send_error(req, "400 Bad Request", "body_incomplete");
+    }
+
+    cJSON *root = cJSON_ParseWithLength((const char *)s_body, (size_t)got);
+    if (root == NULL) {
+        return send_error(req, "400 Bad Request", "invalid_json");
+    }
+    const cJSON *id_item = cJSON_GetObjectItemCaseSensitive(root, "device_id");
+    const bool id_ok = cJSON_IsString(id_item) && id_item->valuestring != NULL &&
+                       strcmp(id_item->valuestring, CLOUD_DEVICE_ID) == 0;
+    cJSON_Delete(root);
+    if (!id_ok) {
+        return send_error(req, "403 Forbidden", "unknown_device");
+    }
+
+    const int slot = device_registry_slot(CLOUD_DEVICE_ID,
+                                          (int)strlen(CLOUD_DEVICE_ID));
+    if (slot < 0) {
+        return send_error(req, "403 Forbidden", "unknown_device");
+    }
+
+    const int rc = device_ingest_accept_http((const char *)s_body, (size_t)got);
+    cJSON *resp = cJSON_CreateObject();
+    if (resp == NULL) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no memory");
+    }
+
+    switch (rc) {
+    case INGEST_RC_OK:
+        cJSON_AddBoolToObject(resp, "ok", true);
+        cJSON_AddBoolToObject(resp, "accepted", true);
+        cJSON_AddStringToObject(resp, "device", CLOUD_DEVICE_ID);
+        cJSON_AddBoolToObject(resp, "dedup", false);
+        return send_json(req, "200 OK", resp);
+    case INGEST_RC_DEDUP:
+        cJSON_AddBoolToObject(resp, "ok", true);
+        cJSON_AddBoolToObject(resp, "accepted", false);
+        cJSON_AddStringToObject(resp, "device", CLOUD_DEVICE_ID);
+        cJSON_AddBoolToObject(resp, "dedup", true);
+        return send_json(req, "200 OK", resp);
     case INGEST_RC_MISSING_DEVICE:
         cJSON_Delete(resp);
         return send_error(req, "400 Bad Request", "missing_device_id");
@@ -1075,6 +1189,12 @@ esp_err_t http_api_register(httpd_handle_t server)
         .handler = ingest_handler,
         .user_ctx = NULL,
     };
+    const httpd_uri_t cloud_ingest_uri = {
+        .uri = "/api/v1/cloud/ingest",
+        .method = HTTP_POST,
+        .handler = cloud_ingest_handler,
+        .user_ctx = NULL,
+    };
     const httpd_uri_t devices_uri = {
         .uri = "/api/v1/devices",
         .method = HTTP_GET,
@@ -1102,6 +1222,7 @@ esp_err_t http_api_register(httpd_handle_t server)
     };
 
     if (httpd_register_uri_handler(server, &ingest_uri) != ESP_OK ||
+        httpd_register_uri_handler(server, &cloud_ingest_uri) != ESP_OK ||
         httpd_register_uri_handler(server, &devices_uri) != ESP_OK ||
         httpd_register_uri_handler(server, &devices_patch_uri) != ESP_OK ||
         httpd_register_uri_handler(server, &devices_create_uri) != ESP_OK ||
@@ -1110,7 +1231,8 @@ esp_err_t http_api_register(httpd_handle_t server)
         return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "registered /api/v1/ingest, /api/v1/devices (GET/POST), "
+    ESP_LOGI(TAG, "registered /api/v1/ingest, /api/v1/cloud/ingest, "
+                  "/api/v1/devices (GET/POST), "
                   "/api/v1/devices/* (PATCH/DELETE)");
 
     /* 批次 E：日志接口由独立模块注册，失败只记 WARN（上面 3 条已经注册好了，
