@@ -285,11 +285,12 @@ void device_status_get(int slot, device_status_t *out)
         break;
     }
 
-    /* 旧逻辑保留：online 且超过 valid_for_seconds 仍要置 UNKNOWN。
-     * （正常帧的 valid_for_seconds 是 8/15，远大于 5s 的新鲜阈值，
-     *  这里主要覆盖协议里给了更短有效期的极端帧。） */
+    /* status 帧会带有效期；仅有 metrics 的槽位保持 0，回退到协议默认值。
+     * 旧逻辑保留：online 且超过有效期仍要置 UNKNOWN。 */
+    uint32_t effective_valid_for =
+        out->valid_for_seconds > 0 ? out->valid_for_seconds : DEFAULT_VALID_FOR;
     if (out->state == DEVICE_STATUS_ONLINE &&
-        age_us > (int64_t)out->valid_for_seconds * 1000000) {
+        age_us > (int64_t)effective_valid_for * 1000000) {
         out->expired = true;
         out->state = DEVICE_STATUS_UNKNOWN;
     }
