@@ -1,14 +1,13 @@
 /*
  * 数据汇入层（批次 B）
  *
- * 把两条链路（MQTT 订阅 / HTTP POST /api/v1/ingest）统一到同一份设备快照：
- *   - MQTT 帧在 esp-mqtt 任务里直接解析 + commit（QoS0，不排队）；
- *   - HTTP 帧由 http_ingest.c 的 handler 解析、校验、入队，worker 任务负责 commit。
+ * HTTP POST /api/v1/ingest 帧由 handler 解析、校验、入队，worker 任务负责
+ * commit 到同一份设备快照。
  *
- * 双路「最后到达为准」（D06）：每台设备只有一份快照，后到的覆盖；
- * 额外记录 last_channel（http / mqtt / none）供 /api/v1/devices 展示。
+ * 每台设备只有一份快照，后到的覆盖；额外记录 last_channel
+ * （http / none）供 /api/v1/devices 展示。
  *
- * 去重只对 HTTP 帧生效（D05）：HTTP 信封带 boot_id + seq，MQTT 协议里没有 seq。
+ * HTTP 信封带 boot_id + seq；相同 boot_id 且 seq <= 上次时按重复帧处理。
  *
  * 主动探测预留接口照旧保留：ingest_from_probe() 仍返回 NOT_SUPPORTED。
  *
@@ -38,7 +37,6 @@
 typedef enum {
     INGEST_CHANNEL_NONE = 0,
     INGEST_CHANNEL_HTTP,
-    INGEST_CHANNEL_MQTT,
 } ingest_channel_t;
 
 /** /api/v1/devices 用的链路元信息（对外最小集合） */
@@ -74,15 +72,6 @@ typedef struct {
  * 队列/worker 未就绪时 /api/v1/ingest 必须返回 503 not_ready。
  */
 esp_err_t device_ingest_init(void);
-
-/**
- * @brief MQTT 数据回调（唯一一个，D04）
- *
- * 内部自己按主题分辨 metrics / status，其余消息直接忽略。
- * 禁用的槽位 → 丢弃；不参与 seq 去重。
- */
-void device_ingest_on_mqtt(const char *topic, int topic_len,
-                           const char *data, int data_len);
 
 /**
  * @brief 接收一帧已读满的 HTTP body（handler 已做鉴权 / 限流 / 白名单）

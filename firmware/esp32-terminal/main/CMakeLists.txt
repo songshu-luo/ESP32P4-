@@ -17,15 +17,15 @@ endif()
 idf_component_register(SRCS "main.c" "app_ui.c" "ui_page_overview.c" "ui_page_monitor.c"
                             "ui_page_settings.c" "app_settings.c" "settings_store.c" "log_ring.c"
                             "ui_page_placeholder.c" "ui_screensaver.c" "wall_sd.c" "background.c"
-                            "eth_link.c" "mqtt_link.c" "device_registry.c" "device_metrics.c" "device_status.c"
+                            "eth_link.c" "device_registry.c" "device_metrics.c" "device_status.c"
                             "device_ingest.c" "device_auth.c" "http_ingest.c"
                             "device_store.c" "device_pending.c"
                             "api_logs.c" "log_file.c"
-                            "ota_update.c" "ota_web.c" "agent_serve.c"
+                            "ota_runtime.c" "http_server.c" "agent_serve.c"
                             "fonts/lv_font_cjk_16.c" "fonts/lv_font_cjk_20.c" "fonts/lv_font_cjk_28.c"
                        INCLUDE_DIRS "." "fonts"
-                       REQUIRES esp32_p4_function_ev_board esp_lvgl_port esp_eth esp_netif esp_event mqtt json
-                                esp_http_server esp_http_client app_update esp_app_format mbedtls
+                       REQUIRES esp32_p4_function_ev_board esp_lvgl_port esp_eth esp_netif esp_event json
+                                esp_http_server app_update esp_app_format
                                 esp_driver_jpeg fatfs
                                 nvs_flash esp_driver_usb_serial_jtag
                        PRIV_REQUIRES spi_flash esp_timer esp_psram esp_hw_support lwip
@@ -33,3 +33,9 @@ idf_component_register(SRCS "main.c" "app_ui.c" "ui_page_overview.c" "ui_page_mo
                        # 从仓库 agents/ 生成。改 agent 源码后必须重跑脚本 + 重新烧录。
                        EMBED_FILES "agent_assets/install-linux.sh"
                                    "agent_assets/linux-agent.tar.gz")
+
+target_compile_definitions(${COMPONENT_LIB} PRIVATE
+    TERMINAL_BASE_VERSION="${TERMINAL_BASE_VERSION}"
+    TERMINAL_FULL_VERSION="${TERMINAL_FULL_VERSION}"
+    TERMINAL_BUILD_UTC="${TERMINAL_BUILD_UTC}"
+    TERMINAL_GIT_COMMIT="${TERMINAL_GIT_COMMIT}")

@@ -10,10 +10,10 @@
 # 凭据类文件一律不进库（真实值只存在于目标机本地）
 *.secrets
 credentials.env
-mosquitto.passwd
+*.passwd
 *.pem
 *.key
-# 各 Agent 的本地配置（含真实 MQTT 密码）
+# 各 Agent 的本地配置（含真实设备凭据）
 **/windows-agent.env
 **/*agent.env.bak
 

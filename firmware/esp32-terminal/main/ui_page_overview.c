@@ -445,7 +445,7 @@ void ui_page_overview_build(lv_obj_t *page)
     s_ctx.lbl_net_detail = ui_label(card_net, &lv_font_cjk_16, COLOR_MUTED, "未启动");
     lv_obj_align(s_ctx.lbl_net_detail, LV_ALIGN_BOTTOM_LEFT, 0, 0);
 
-    /* ---- 底部右：实时时钟（沿用原 MQTT 卡那一格） ---- */
+    /* ---- 底部右：实时时钟 ---- */
     lv_obj_t *card_clock = ui_card(page, 468, 150);
     lv_obj_align(card_clock, LV_ALIGN_BOTTOM_RIGHT, -32, -24);
 

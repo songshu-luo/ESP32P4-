@@ -2,7 +2,7 @@
 
 把一台 Linux 机器的 CPU / 内存 / 磁盘 / 温度 / 网络，通过 **纯 HTTP** 上报给 Smart Terminal 板子。
 
-- **纯 HTTP**：产品版不带 MQTT（方案 D15），本目录不含任何 paho 依赖。
+- **纯 HTTP**：只向板子的 `/api/v1/ingest` 上报，不依赖额外消息中间件。
 - **纯标准库**：只用 `python3` 自带模块，不装 pip 包，不用 psutil。
 - **复用发送层**：`agents/common/sender.py` 负责 `seq`、0.5 s 限流、401/403 退避、8 KB 上限，本目录不重复实现。
 

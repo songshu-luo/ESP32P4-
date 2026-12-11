@@ -3,10 +3,10 @@
 为什么不用 psutil（与泰山派 Agent 同样的理由）：
   1. 用户机器上没有 psutil，也不想为 24×7 运行的后台程序引入 pip 依赖；
   2. GetSystemTimes / GlobalMemoryStatusEx / GetDiskFreeSpaceExW 已经能覆盖
-     protocol/topics-v1.md §4.2 要求的指标；
+     protocol/http-ingest-v1.md 要求的指标；
   3. 少一个依赖 = 少一个开机自启失败的故障面。
 
-字段缺失一律返回 None，不拿 0 冒充（protocol/topics-v1.md §4.2）。
+字段缺失一律返回 None，不拿 0 冒充（protocol/http-ingest-v1.md）。
 温度尤其如此：普通权限读不到 CPU 传感器，宁可给 null 让屏幕显示 "--"，
 也不要编一个数字上去。
 """
@@ -926,8 +926,8 @@ def read_uptime_seconds() -> int:
     return int(ms // 1000)
 
 
-def local_ip_addresses(broker_host: str) -> list[str]:
-    """取本机在「通往 broker」的那块网卡上的 IP。
+def local_ip_addresses(board_host: str) -> list[str]:
+    """取本机在「通往板子」的那块网卡上的 IP。
 
     不遍历所有网卡：Hyper-V / WSL / 虚拟网卡会给出一堆 172.x 地址，
     屏幕上也放不下，而且它们不代表设备在 LAN 上的身份。
@@ -937,7 +937,7 @@ def local_ip_addresses(broker_host: str) -> list[str]:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         # UDP connect 不发包，只是让内核选出出口网卡
-        sock.connect((broker_host, 1883))
+        sock.connect((board_host, 80))
         ip = sock.getsockname()[0]
     except OSError:
         ip = ""

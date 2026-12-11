@@ -1,7 +1,7 @@
 # 分区表（OTA：双 app 槽）
 #
 # 背景：从单 factory 迁移到 ota_0 / ota_1，保留 nvs 与 phy_init 的原偏移，
-# 因此已有 Wi-Fi/MQTT 配置不丢。otadata 放在 0x11000，两个 app 槽各 4 MB。
+# 因此已有设备配置不丢。otadata 放在 0x11000，两个 app 槽各 4 MB。
 #
 # 首次迁移必须用 USB 同时烧 bootloader、partition-table 和 app；只烧 app
 # 会按旧分区表校验，报 app image 越界或无法启动。
@@ -9,8 +9,8 @@
 # OTA 运行逻辑：
 #   - 当前运行槽由 otadata 选择；
 #   - 新固件写入另一个槽，校验通过后切槽重启；
-#   - 新固件首次启动为 PENDING_VERIFY，收到 MQTT 首帧后标记 valid，
-#     120 秒内没有首帧则回滚到旧槽。
+#   - 新固件首次启动为 PENDING_VERIFY，本地健康自检通过后标记 valid，
+#     120 秒内自检不通过则回滚到旧槽。
 
 # Name,     Type, SubType, Offset,   Size,     Flags
 nvs,        data, nvs,     0xa000,   0x6000,

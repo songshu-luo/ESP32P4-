@@ -1,14 +1,12 @@
-"""Windows 指标 Agent —— 配置加载（纯 HTTP + 设备 token）。
+"""Windows 指标 Agent 配置加载（纯 HTTP + 设备 token）。
 
 设备只需要三样东西就能上线：板子地址、设备 ID、设备 token。
-MOSQUITTO_* 与 WINDOWS_AGENT_USER/PASS 只为旧部署保留：有就用，没有不报错。
 
 查找顺序（后面的覆盖前面的）：
   1. 同目录 agent.env                          —— 开发调试用
-  2. %ProgramData%\\taishan-hub\\windows-agent.env —— 旧部署路径（兼容）
-  3. %ProgramData%\\SmartTerminal\\agent.env     —— 正式部署路径
-  4. 真实环境变量                              —— 临时覆盖用
-  5. 命令行参数                                —— 优先级最高
+  2. %ProgramData%\\SmartTerminal\\agent.env     —— 正式部署路径
+  3. 真实环境变量                              —— 临时覆盖用
+  4. 命令行参数                                —— 优先级最高
 
 指定 --config PATH 时只读该文件（其余文件候选跳过），环境变量与命令行
 仍然可以覆盖，便于排障时临时指一台板子。
@@ -24,13 +22,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ENV_FILENAME = "agent.env"
-LEGACY_ENV_FILENAME = "windows-agent.env"
 
 PROGRAMDATA = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
 # 正式部署路径（Windows 安装脚本写的那个文件）
 DEPLOY_ENV_PATH = PROGRAMDATA / "SmartTerminal" / ENV_FILENAME
-# 旧部署路径：升级上来的机器可能还留着，继续读，避免升级即掉线
-LEGACY_DEPLOY_ENV_PATH = PROGRAMDATA / "taishan-hub" / LEGACY_ENV_FILENAME
 # 开发调试：脚本同目录
 DEV_ENV_PATH = Path(__file__).resolve().parent / ENV_FILENAME
 
@@ -62,16 +57,10 @@ class AgentConfig:
     board_url: str = ""
     device_token: str = ""
 
-    # 旧 MQTT 部署字段：只为兼容老 env 保留，纯 HTTP 部署留空即可
-    broker_host: str = ""
-    broker_port: int = 1883
-    username: str = ""
-    password: str = ""
-
     agent_version: str = "0.2.0"
     schema_version: int = 6
 
-    # 采样/发布节奏，与 protocol/topics-v1.md §4.2 一致
+    # 采样/发布节奏，与 protocol/http-ingest-v1.md 的指标定义一致
     cpu_interval: float = 2.0
     memory_interval: float = 2.0
     temperature_interval: float = 30.0
@@ -92,22 +81,12 @@ class AgentConfig:
     disk_path: str = "C:\\"
     service_names: tuple[str, ...] = ()
 
-    # 纯 HTTP 是默认；留 mqtt / both 只为兼容老机器，Sender 行为不改
-    push_mode: str = "http"
     platform: str = "windows"
 
     @property
     def push_target(self) -> str:
         """Sender 读这个属性当 HTTP base URL。"""
         return self.board_url
-
-    @property
-    def status_topic(self) -> str:
-        return f"hub/v1/devices/{self.device_id}/status"
-
-    @property
-    def metrics_topic(self) -> str:
-        return f"hub/v1/devices/{self.device_id}/metrics"
 
 
 def _parse_services(raw: str) -> tuple[str, ...]:
@@ -120,16 +99,9 @@ _ENV_ALIASES = {
     "BOARD_URL": ("SMART_TERMINAL_BOARD", "BOARD_URL", "PUSH_TARGET"),
     "DEVICE_ID": ("SMART_TERMINAL_ID", "DEVICE_ID", "WINDOWS_DEVICE_ID"),
     "TOKEN": ("SMART_TERMINAL_TOKEN", "TOKEN", "DEVICE_TOKEN"),
-    "MOSQUITTO_HOST": ("MOSQUITTO_HOST",),
-    "MOSQUITTO_PORT": ("MOSQUITTO_PORT",),
-    "WINDOWS_AGENT_USER": ("WINDOWS_AGENT_USER",),
-    "WINDOWS_AGENT_PASS": ("WINDOWS_AGENT_PASS",),
     "WINDOWS_DISK_PATH": ("WINDOWS_DISK_PATH",),
     "WINDOWS_SERVICES": ("WINDOWS_SERVICES",),
-    "PUSH_MODE": ("PUSH_MODE",),
 }
-
-_VALID_PUSH_MODES = ("mqtt", "http", "both")
 
 # 必填三要素：(当前键名, 兼容旧键名, 覆盖用环境变量名)
 _REQUIRED = (
@@ -159,8 +131,8 @@ def load_config(
     if env_path is not None:
         candidates = [Path(env_path)]
     else:
-        # 后面的覆盖前面的：同目录开发文件 -> 旧路径 -> 正式路径
-        candidates = [DEV_ENV_PATH, LEGACY_DEPLOY_ENV_PATH, DEPLOY_ENV_PATH]
+        # 后面的覆盖前面的：同目录开发文件 -> 正式路径
+        candidates = [DEV_ENV_PATH, DEPLOY_ENV_PATH]
 
     values: dict[str, str] = {}
     for path in candidates:
@@ -210,28 +182,10 @@ def load_config(
     def get(key: str, aliases: tuple[str, ...] = ()) -> str:
         return _first(values, (key,) + aliases)
 
-    try:
-        port = int(values.get("MOSQUITTO_PORT", "1883"))
-    except ValueError as exc:
-        raise ConfigError(
-            f"MOSQUITTO_PORT 不是整数：{values.get('MOSQUITTO_PORT')!r}"
-        ) from exc
-
-    push_mode = (values.get("PUSH_MODE", "http").strip().lower() or "http")
-    if push_mode not in _VALID_PUSH_MODES:
-        raise ConfigError(
-            f"PUSH_MODE 取值非法：{push_mode!r}（只接受 {' / '.join(_VALID_PUSH_MODES)}）"
-        )
-
     return AgentConfig(
         device_id=get("DEVICE_ID", ("WINDOWS_DEVICE_ID",)),
         board_url=get("BOARD_URL", ("PUSH_TARGET",)).rstrip("/"),
         device_token=get("TOKEN", ("DEVICE_TOKEN",)),
-        broker_host=(values.get("MOSQUITTO_HOST") or "").strip(),
-        broker_port=port,
-        username=(values.get("WINDOWS_AGENT_USER") or "").strip(),
-        password=(values.get("WINDOWS_AGENT_PASS") or "").strip(),
         disk_path=values.get("WINDOWS_DISK_PATH", "C:\\"),
         service_names=_parse_services(values.get("WINDOWS_SERVICES", "W32Time")),
-        push_mode=push_mode,
     )

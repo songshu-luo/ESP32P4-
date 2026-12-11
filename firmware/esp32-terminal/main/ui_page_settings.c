@@ -5,8 +5,8 @@
  *
  *   480x140 @ (16,0)     卡 A 显示：亮度滑块 + 息屏超时
  *   480x140 @ (504,0)    卡 B 网络：链路 / IP / 网关 + MAC
- *   480x140 @ (16,148)   卡 C 连接：MQTT / 收包计数 / 对时
- *   480x140 @ (504,148)  卡 D 固件：版本 / 运行槽 / OTA 地址 / 更新状态
+ *   480x140 @ (16,148)   卡 C 连接：HTTP 收包 / 最近帧 / 对时
+ *   480x140 @ (504,148)  卡 D 固件：版本 / 运行槽 / 管理页 / 健康状态
  *   976x130 @ (16,296)   卡 E 诊断日志：最近 6 条 ESP_LOG
  *   976x48  @ (16,432)   卡 F 接入确认：新设备接入需屏幕确认（M1）
  *
@@ -27,17 +27,16 @@
 #include <string.h>
 #include <time.h>
 
-#include "esp_app_desc.h"
-#include "esp_ota_ops.h"
 #include "esp_timer.h"
 
 #include "app_settings.h"
 #include "device_auth.h"
 #include "device_pending.h"
 #include "eth_link.h"
+#include "http_ingest.h"
+#include "http_server.h"
 #include "log_ring.h"
-#include "mqtt_link.h"
-#include "ota_update.h"
+#include "ota_runtime.h"
 
 #include "fonts/cjk_fonts.h"
 
@@ -65,14 +64,14 @@ static lv_obj_t *s_lbl_net_link;
 static lv_obj_t *s_lbl_net_ip;
 static lv_obj_t *s_lbl_net_gw;
 
-static lv_obj_t *s_lbl_mqtt_state;
-static lv_obj_t *s_lbl_mqtt_count;
+static lv_obj_t *s_lbl_http_state;
+static lv_obj_t *s_lbl_http_count;
 static lv_obj_t *s_lbl_clock;
 
 static lv_obj_t *s_lbl_fw_version;
 static lv_obj_t *s_lbl_fw_slot;
-static lv_obj_t *s_lbl_fw_ota;
-static lv_obj_t *s_lbl_fw_update;
+static lv_obj_t *s_lbl_fw_http;
+static lv_obj_t *s_lbl_fw_runtime;
 
 static lv_obj_t *s_lbl_log_count;
 static lv_obj_t *s_lbl_log_body;
@@ -412,34 +411,25 @@ static void build_network_card(lv_obj_t *parent)
 
 /* ---------------------------------------------------------------- 卡 C：连接 */
 
-static const char *mqtt_state_text(mqtt_link_state_t state)
-{
-    switch (state) {
-    case MQTT_LINK_ONLINE:       return "在线";
-    case MQTT_LINK_AUTH_FAIL:    return "鉴权失败";
-    case MQTT_LINK_RESOLVE_FAIL: return "解析失败";
-    default:                     return "断开";
-    }
-}
-
 static void build_connect_card(lv_obj_t *parent)
 {
     lv_obj_t *card = ui_card(parent, 480, 140);
     lv_obj_set_pos(card, 16, 148);
 
-    lv_obj_t *title = ui_label(card, &lv_font_cjk_20, COLOR_TEXT, "连接");
+    lv_obj_t *title = ui_label(card, &lv_font_cjk_20, COLOR_TEXT, "HTTP 收包");
     lv_obj_set_pos(title, 0, 0);
 
-    s_lbl_mqtt_state = ui_label(card, &lv_font_cjk_16, COLOR_TEXT, "断开 -- -> --");
-    lv_obj_set_pos(s_lbl_mqtt_state, 0, 36);
-    lv_obj_set_size(s_lbl_mqtt_state, 448, 20);
-    lv_label_set_long_mode(s_lbl_mqtt_state, LV_LABEL_LONG_DOT);
+    s_lbl_http_state = ui_label(card, &lv_font_cjk_16, COLOR_TEXT,
+                                "HTTP 服务 等待启动");
+    lv_obj_set_pos(s_lbl_http_state, 0, 36);
+    lv_obj_set_size(s_lbl_http_state, 448, 20);
+    lv_label_set_long_mode(s_lbl_http_state, LV_LABEL_LONG_DOT);
 
-    s_lbl_mqtt_count = ui_label(card, &lv_font_cjk_16, COLOR_TEXT,
-                                "收包 0（metrics 0 / status 0）");
-    lv_obj_set_pos(s_lbl_mqtt_count, 0, 60);
-    lv_obj_set_size(s_lbl_mqtt_count, 448, 20);
-    lv_label_set_long_mode(s_lbl_mqtt_count, LV_LABEL_LONG_DOT);
+    s_lbl_http_count = ui_label(card, &lv_font_cjk_16, COLOR_TEXT,
+                                "累计 0 / 接收 0 / 重复 0");
+    lv_obj_set_pos(s_lbl_http_count, 0, 60);
+    lv_obj_set_size(s_lbl_http_count, 448, 20);
+    lv_label_set_long_mode(s_lbl_http_count, LV_LABEL_LONG_DOT);
 
     s_lbl_clock = ui_label(card, &lv_font_cjk_16, COLOR_TEXT, "对时 未同步");
     lv_obj_set_pos(s_lbl_clock, 0, 84);
@@ -465,16 +455,18 @@ static void build_firmware_card(lv_obj_t *parent)
     lv_obj_set_size(s_lbl_fw_slot, 448, 20);
     lv_label_set_long_mode(s_lbl_fw_slot, LV_LABEL_LONG_DOT);
 
-    s_lbl_fw_ota = ui_label(card, &lv_font_cjk_16, COLOR_TEXT, "OTA 页面 等待网络");
-    lv_obj_set_pos(s_lbl_fw_ota, 0, 80);
-    lv_obj_set_size(s_lbl_fw_ota, 448, 20);
-    lv_label_set_long_mode(s_lbl_fw_ota, LV_LABEL_LONG_DOT);
+    s_lbl_fw_http = ui_label(card, &lv_font_cjk_16, COLOR_TEXT,
+                             "管理页 等待网络");
+    lv_obj_set_pos(s_lbl_fw_http, 0, 80);
+    lv_obj_set_size(s_lbl_fw_http, 448, 20);
+    lv_label_set_long_mode(s_lbl_fw_http, LV_LABEL_LONG_DOT);
 
-    /* 第 4 行：卡片底部还剩 20 px，够放一行 16 px 的更新状态 */
-    s_lbl_fw_update = ui_label(card, &lv_font_cjk_16, COLOR_TEXT, "更新状态 --");
-    lv_obj_set_pos(s_lbl_fw_update, 0, 102);
-    lv_obj_set_size(s_lbl_fw_update, 448, 20);
-    lv_label_set_long_mode(s_lbl_fw_update, LV_LABEL_LONG_DOT);
+    /* 第 4 行：自检 / 回滚运行态，仅展示，不提供升级控制。 */
+    s_lbl_fw_runtime = ui_label(card, &lv_font_cjk_16, COLOR_TEXT,
+                                "健康状态 --");
+    lv_obj_set_pos(s_lbl_fw_runtime, 0, 102);
+    lv_obj_set_size(s_lbl_fw_runtime, 448, 20);
+    lv_label_set_long_mode(s_lbl_fw_runtime, LV_LABEL_LONG_DOT);
 }
 
 /* ---------------------------------------------------------------- 卡 E：诊断日志 */
@@ -568,24 +560,26 @@ static void refresh_network_card(void)
 
 static void refresh_connect_card(void)
 {
-    mqtt_link_status_t mqtt;
-    mqtt_link_get_status(&mqtt);
-
+    http_ingest_stats_t stats;
+    http_ingest_get_stats(&stats);
     char buf[192];
 
-    /* 行 1：中文状态 + broker 主机名 → 解析到的 IP */
-    snprintf(buf, sizeof(buf), "%s %s -> %s",
-             mqtt_state_text(mqtt.state),
-             mqtt.host[0] ? mqtt.host : "--",
-             mqtt.ip[0] ? mqtt.ip : "--");
-    lv_label_set_text(s_lbl_mqtt_state, buf);
+    if (http_server_ready()) {
+        if (stats.last_device[0] != '\0' && stats.last_age_ms != UINT32_MAX) {
+            snprintf(buf, sizeof(buf), "HTTP 服务 在线 | 最近帧 %s %u B",
+                     stats.last_device, (unsigned)stats.last_bytes);
+        } else {
+            snprintf(buf, sizeof(buf), "HTTP 服务 在线 | 等待首帧");
+        }
+    } else {
+        snprintf(buf, sizeof(buf), "HTTP 服务 等待启动");
+    }
+    lv_label_set_text(s_lbl_http_state, buf);
 
-    /* 行 2：总包数 + 按主题分类的计数，能区分 metrics 停了还是 status 停了 */
-    snprintf(buf, sizeof(buf), "收包 %u（metrics %u / status %u）",
-             (unsigned)mqtt.msg_count,
-             (unsigned)mqtt.metrics_count,
-             (unsigned)mqtt.status_count);
-    lv_label_set_text(s_lbl_mqtt_count, buf);
+    snprintf(buf, sizeof(buf), "累计 %u | 接收 %u | 重复 %u | 拒绝 %u",
+             (unsigned)stats.total, (unsigned)stats.accepted,
+             (unsigned)stats.duplicates, (unsigned)stats.rejected);
+    lv_label_set_text(s_lbl_http_count, buf);
 
     /* 行 3：对时状态。没对上时本地时间还是 1970，展示出来只会误导，
      * 所以只在已同步时附上时间。 */
@@ -605,36 +599,32 @@ static void refresh_connect_card(void)
 
 static void refresh_firmware_card(void)
 {
-    const esp_app_desc_t *desc = esp_app_get_description();
-    if (desc != NULL) {
-        lv_label_set_text(s_lbl_fw_version, desc->version);
-    }
-
-    const esp_partition_t *running = esp_ota_get_running_partition();
-    const char *label = (running != NULL && running->label[0] != '\0')
-                            ? running->label : "--";
+    ota_runtime_status_t runtime;
+    ota_runtime_get_status(&runtime);
+    lv_label_set_text(s_lbl_fw_version,
+                      runtime.current_version[0] ? runtime.current_version : "--");
 
     char uptime[48];
     format_uptime(uptime, sizeof(uptime),
                   (uint64_t)(esp_timer_get_time() / 1000000));
 
     char buf[160];
-    snprintf(buf, sizeof(buf), "运行槽 %s | 开机 %s", label, uptime);
+    snprintf(buf, sizeof(buf), "运行槽 %s | 开机 %s",
+             runtime.running_slot[0] ? runtime.running_slot : "--", uptime);
     lv_label_set_text(s_lbl_fw_slot, buf);
 
     eth_link_status_t eth;
     eth_link_get_status(&eth);
     if (eth.ip[0] != '\0') {
-        snprintf(buf, sizeof(buf), "OTA 页面 http://%s/", eth.ip);
+        snprintf(buf, sizeof(buf), "管理页 http://%s/", eth.ip);
     } else {
-        snprintf(buf, sizeof(buf), "OTA 页面 等待网络");
+        snprintf(buf, sizeof(buf), "管理页 等待网络");
     }
-    lv_label_set_text(s_lbl_fw_ota, buf);
+    lv_label_set_text(s_lbl_fw_http, buf);
 
-    ota_status_t ota;
-    ota_update_get_status(&ota);
-    snprintf(buf, sizeof(buf), "更新状态 %s", ota_update_state_name(ota.state));
-    lv_label_set_text(s_lbl_fw_update, buf);
+    snprintf(buf, sizeof(buf), "健康状态 %s",
+             ota_runtime_state_name(runtime.state));
+    lv_label_set_text(s_lbl_fw_runtime, buf);
 }
 
 static void refresh_log_card(void)

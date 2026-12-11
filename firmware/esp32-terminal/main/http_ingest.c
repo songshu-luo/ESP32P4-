@@ -1,7 +1,7 @@
 /*
  * HTTP 数据接入（批次 B）
  *
- * 复用 ota_web.c 里那一个 httpd 实例（D01），在它注册完自带 4 条 URI 之后
+ * 复用 http_server.c 里那一个 httpd 实例（D01），在它注册完页面与状态 URI 之后
  * 由 http_api_register() 再注册 5 条（M1 新增 POST /api/v1/devices 与
  * DELETE /api/v1/devices/{id}）。handler 都跑在 httpd 自己的任务里，
  * 所以本文件里的限流计数用普通 static 即可（不加锁）。
@@ -26,6 +26,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "freertos/FreeRTOS.h"
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -78,6 +80,10 @@ typedef struct {
 static uint8_t  *s_body;                 /* 8 KiB 接收缓冲（PSRAM 优先） */
 static bool      s_ready;                /* 缓冲 + 队列都就绪 */
 
+static portMUX_TYPE s_stats_lock = portMUX_INITIALIZER_UNLOCKED;
+static http_ingest_stats_t s_stats;
+static int64_t s_stats_last_frame_us;
+
 /* 全局限流（R1：static，不进头文件） */
 static rate_slot_t s_global_rate;
 
@@ -99,6 +105,38 @@ static bool rate_allow(rate_slot_t *slot, uint16_t limit, int64_t now_us)
     }
     slot->counter++;
     return true;
+}
+
+static void stats_note_result(const char *device_id, size_t bytes, int rc)
+{
+    taskENTER_CRITICAL(&s_stats_lock);
+    s_stats.total++;
+    if (rc == INGEST_RC_OK || rc == INGEST_RC_DEDUP) {
+        s_stats.accepted++;
+        if (rc == INGEST_RC_DEDUP) {
+            s_stats.duplicates++;
+        }
+        snprintf(s_stats.last_device, sizeof(s_stats.last_device), "%s",
+                 device_id != NULL ? device_id : "");
+        s_stats.last_bytes = (uint32_t)bytes;
+        s_stats_last_frame_us = esp_timer_get_time();
+    } else {
+        s_stats.rejected++;
+    }
+    taskEXIT_CRITICAL(&s_stats_lock);
+}
+
+void http_ingest_get_stats(http_ingest_stats_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    taskENTER_CRITICAL(&s_stats_lock);
+    *out = s_stats;
+    out->last_age_ms = (s_stats_last_frame_us > 0)
+        ? (uint32_t)((esp_timer_get_time() - s_stats_last_frame_us) / 1000)
+        : UINT32_MAX;
+    taskEXIT_CRITICAL(&s_stats_lock);
 }
 
 /** 统一 JSON 回包：application/json + Cache-Control: no-store */
@@ -221,7 +259,6 @@ static const char *channel_name(ingest_channel_t ch)
 {
     switch (ch) {
     case INGEST_CHANNEL_HTTP: return "http";
-    case INGEST_CHANNEL_MQTT: return "mqtt";
     case INGEST_CHANNEL_NONE:
     default:                  return "none";
     }
@@ -340,6 +377,7 @@ static esp_err_t ingest_handler(httpd_req_t *req)
      *    避免把 cJSON 树跨模块暴露。 */
     cJSON_Delete(root);
     const int rc = device_ingest_accept_http((const char *)s_body, (size_t)got);
+    stats_note_result(device_id, (size_t)got, rc);
 
     cJSON *resp = cJSON_CreateObject();
     if (resp == NULL) {
@@ -454,6 +492,7 @@ static esp_err_t cloud_ingest_handler(httpd_req_t *req)
     }
 
     const int rc = device_ingest_accept_http((const char *)s_body, (size_t)got);
+    stats_note_result(CLOUD_DEVICE_ID, (size_t)got, rc);
     cJSON *resp = cJSON_CreateObject();
     if (resp == NULL) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no memory");

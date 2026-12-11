@@ -4,12 +4,11 @@
  * 当前已完成的阶段：
  *   S0 屏幕点亮 + GT911 触摸 + 背光
  *   S1 以太网（IP101GRI / EMAC RMII）后台启动并显示 DHCP 地址
- *   S2-a MQTT 接入：解析 squirrel-lckfb.local → 连接 → 订阅
- *   S2-b 把 hub/v1/devices/{id}/metrics 解析成屏幕上的指标卡
+ *   S2-b 把 HTTP 上报的指标解析成屏幕上的指标卡
  *   S2-e 多设备：device_registry 槽位表，总览页逐设备显示
  *
  * 不依赖 PC，符合方案 §6.3「启动不得阻塞在网络」：
- * 网络与 MQTT 在独立任务里初始化，主流程只负责把 UI 建好。
+ * 网络与 HTTP 服务在独立任务里初始化，主流程只负责把 UI 建好。
  */
 
 #include "sdkconfig.h"
@@ -39,9 +38,8 @@
 #include "eth_link.h"
 #include "log_file.h"
 #include "log_ring.h"
-#include "mqtt_link.h"
-#include "ota_update.h"
-#include "ota_web.h"
+#include "http_server.h"
+#include "ota_runtime.h"
 #include "net_config.h"
 
 static const char *TAG = "app_main";
@@ -51,7 +49,7 @@ static const char *TAG = "app_main";
 
 /* 本机时区：CST-8 = 中国标准时间 UTC+8（POSIX TZ 的符号与直觉相反，负号表示东八区） */
 #define APP_TZ              "CST-8"
-/* 局域网里的 Hub（泰山派）同时跑 chrony/ntpd，用它当首选 NTP 服务器，不依赖外网 */
+/* 产品网络网关作为首选 NTP 服务器，不依赖公网域名解析。 */
 #define APP_NTP_SERVER      NET_CFG_NTP_SERVER
 
 /**
@@ -155,15 +153,14 @@ void app_main(void)
     /* 先建界面再开背光：避免用户先看到一片未初始化的花屏 */
     ESP_ERROR_CHECK(bsp_display_brightness_set(APP_BACKLIGHT_PERCENT));
 
-    /* OTA 状态机必须在 MQTT 开始收包前初始化，否则首帧无法确认新固件 */
-    esp_err_t ota_err = ota_update_init();
+    /* Initialize the rollback runtime before HTTP starts accepting requests. */
+    esp_err_t ota_err = ota_runtime_init();
     if (ota_err != ESP_OK) {
-        ESP_LOGE(TAG, "ota update init failed: %s", esp_err_to_name(ota_err));
+        ESP_LOGE(TAG, "ota runtime init failed: %s", esp_err_to_name(ota_err));
     }
 
     /* 批次 B：鉴权（含 nvs_flash_init）→ 数据层 → 采样线程。
-     * 必须在 ota_web_start_async() 之前，因为 httpd 起来时就要注册 ingest URI；
-     * 也必须在 mqtt_link_start_async() 之前，因为回调要在首帧到达前挂好。
+     * 必须在 http_server_start_async() 之前，因为 httpd 起来时就要注册 ingest URI。
      * 各 init 失败只记日志，不 abort、不 return（沿用现有风格）。 */
     esp_err_t auth_err = device_auth_init();
     if (auth_err != ESP_OK) {
@@ -206,32 +203,16 @@ void app_main(void)
         ESP_LOGI(TAG, "ethernet starting in background (RJ45 needed for link)");
     }
 
-    /* OTA 网页也等以太网拿到 IP 后再启动，不阻塞这里 */
-    ota_err = ota_web_start_async();
+    /* The HTTP service waits for the Ethernet netif without blocking app_main. */
+    ota_err = http_server_start_async();
     if (ota_err != ESP_OK) {
-        ESP_LOGE(TAG, "ota web start failed: %s", esp_err_to_name(ota_err));
+        ESP_LOGE(TAG, "http service start failed: %s", esp_err_to_name(ota_err));
     }
 
     /* SNTP 依赖 lwip 网络栈（已在以太网启动前初始化），这里只是开一个后台轮询，
-     * 不等待同步完成，因此不会拖慢后面的 UI 或 MQTT 启动。 */
+     * 不等待同步完成，因此不会拖慢 UI 或 HTTP 服务启动。 */
     sntp_start();
 
-#if CONFIG_TERMINAL_MQTT_ENABLE
-    /* MQTT 也自己等以太网就绪，所以这里紧接着启动即可，不会互相阻塞 */
-    err = mqtt_link_start_async();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "mqtt start failed: %s", esp_err_to_name(err));
-    } else {
-        /* 数据回调只注册一个（D04）：device_ingest 内部自己按主题
-         * 分辨 metrics / status，再分别调 parse + commit。 */
-        mqtt_link_add_data_cb(device_ingest_on_mqtt);
-        ESP_LOGI(TAG, "mqtt link starting in background, ingest hooked");
-    }
-#else
-    /* 产品版（CONFIG_TERMINAL_MQTT_ENABLE=n）：纯 HTTP，不连 broker，
-     * 也就不存在重连退避刷日志的问题。 */
-    ESP_LOGI(TAG, "mqtt disabled at build time (HTTP only)");
-#endif
-
-    ESP_LOGI(TAG, "S2-e multi-device ready - backlight %d%%", APP_BACKLIGHT_PERCENT);
+    ESP_LOGI(TAG, "M3A HTTP-only firmware ready - backlight %d%%",
+             APP_BACKLIGHT_PERCENT);
 }

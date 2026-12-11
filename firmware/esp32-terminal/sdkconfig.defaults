@@ -36,19 +36,17 @@ CONFIG_FREERTOS_HZ=1000
 CONFIG_IDF_EXPERIMENTAL_FEATURES=y
 
 # ---- OTA / 启动回滚 ----
-# 新固件首次启动处于 PENDING_VERIFY；由 ota_update 的本地自检（配置健全 /
+# 新固件首次启动处于 PENDING_VERIFY；由 ota_runtime 的本地自检（配置健全 /
 # UI 帧计数增长 / netif 已创建 / HTTP 已启动）标记 valid，
 # 120 秒内自检不通过则回滚到旧槽。
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 
 # ---- lwIP socket 上限 ----
-# 默认 10 个 socket 在「HTTP 客户端(OTA 下载) + HTTP 服务端(网页) + MQTT
-# + SNTP/DNS」同时在线时会被占满，表现为偶发 socket 分配失败、网页或 MQTT
-# 连不上。显式提高到 16，给并发连接留出余量（RAM 开销很小）。
+# 默认 10 个 socket 在「HTTP 服务端 + SNTP/DNS + 多设备上报」同时在线时
+# 可能被占满，显式提高到 16，给并发连接留出余量（RAM 开销很小）。
 CONFIG_LWIP_MAX_SOCKETS=16
 
 # ---- BSP 选择 ----
-CONFIG_BSP_SELECT_ESP32_P4_FUNCTION_EV_BOARD=y
 CONFIG_BSP_LCD_TYPE_1024_600=y
 
 # ---- 单帧缓冲 ----
@@ -98,21 +96,3 @@ CONFIG_ETH_PHY_INTERFACE_RMII=y
 CONFIG_ETH_DMA_BUFFER_SIZE=512
 CONFIG_ETH_DMA_RX_BUFFER_NUM=20
 CONFIG_ETH_DMA_TX_BUFFER_NUM=10
-
-# ---- MQTT 客户端（S2-a）----
-# 走泰山派 Hub 的 Mosquitto（protocol/topics-v1.md）。
-# 选 MQTT 5：Mosquitto 在 3.1.1 下对越权发布是「静默丢弃」，只有 5.0 会回
-# Not authorized；诊断信息的差别在这一阶段至关重要。
-CONFIG_MQTT_PROTOCOL_5=y
-CONFIG_MQTT_PROTOCOL_311=y
-
-# Broker 地址、端口、账号见 main/Kconfig.projbuild。
-# 密码本身不放这里：构建时用 SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.secrets"
-# 把本地未提交的 sdkconfig.secrets 叠加上去（见 docs/S2a-MQTT接入.md）。
-CONFIG_TERMINAL_MQTT_BROKER_HOST="squirrel-lckfb.local"
-CONFIG_TERMINAL_MQTT_HOST_FALLBACK_NAME="squirrel-lckfb"
-CONFIG_TERMINAL_MQTT_HOST_FALLBACK_IP="192.168.0.156"
-CONFIG_TERMINAL_MQTT_PORT=1883
-CONFIG_TERMINAL_MQTT_CLIENT_ID="esp32-terminal"
-CONFIG_TERMINAL_MQTT_USERNAME="esp32-terminal"
-CONFIG_TERMINAL_MQTT_PASSWORD=""

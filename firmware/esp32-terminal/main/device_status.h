@@ -1,9 +1,9 @@
 /*
  * 设备在线状态（S2-c 单设备版 → S2-e 多设备 → 批次 B 五态）
  *
- * 解析 hub/v1/devices/{device_id}/status（含 LWT 的 offline 帧），按设备槽位
+ * 解析 HTTP status 信封（含主动 offline 帧），按设备槽位
  * 提供互斥保护的只读快照。槽位由 device_registry 分配，和 device_metrics
- * 共用同一套下标。在线判定规则见 .c 文件头与 protocol/topics-v1.md §3。
+ * 共用同一套下标。在线判定规则见 .c 文件头与 protocol/http-ingest-v1.md。
  *
  * 批次 B 起新增五态 link_state（UNKNOWN / ONLINE / STALE / OFFLINE / DISABLED），
  * 状态机只在 250ms 采样线程里推进；旧字段 state / expired / age_ms 的语义
@@ -38,7 +38,7 @@ typedef enum {
  *   UNKNOWN  未接入：从未收到过有效帧
  *   ONLINE   在线：最近 5s 内有帧
  *   STALE    延迟：5s < age ≤ 15s
- *   OFFLINE  离线：age > 15s，或连续 3 个显式 offline 帧（LWT）
+ *   OFFLINE  离线：age > 15s，或连续 3 个显式 offline 帧
  *   DISABLED 运行时禁用（PATCH /api/v1/devices/{id}）
  */
 typedef enum {
@@ -100,7 +100,7 @@ typedef struct {
 /**
  * @brief 初始化互斥锁与全部空快照
  *
- * 必须在 device_ingest_init() / MQTT 回调注册之前调用。
+ * 必须在 device_ingest_init() 之前调用。
  */
 esp_err_t device_status_init(void);
 
@@ -118,7 +118,7 @@ esp_err_t device_status_start_sampler(void);
  * 只解析、不写快照：调用方（device_ingest）可以先把 metrics 与 status 都解析成功，
  * 再统一 commit，避免半帧落盘。
  *
- * @param root  cJSON 根对象（完整的 MQTT 信封，不是 payload）
+ * @param root  cJSON 根对象（完整的 HTTP 信封，不是 payload）
  * @param dst   调用方清零后的目标结构
  * @return 信封 / 必填字段不合格时返回 false
  */

@@ -1,7 +1,7 @@
 # Windows 指标 Agent（纯 HTTP + device token）
 
 把本机（Windows 11）的 CPU / 内存 / 磁盘 / 运行时长，直接 `POST` 到
-ESP32 终端的 `/api/v1/ingest`，不需要 Hub、不需要 MQTT、不需要装 Python。
+ESP32 终端的 `/api/v1/ingest`。交付形态是单个 exe，目标机不需要 Python。
 
 | 项目 | 值 |
 | --- | --- |
@@ -13,8 +13,8 @@ ESP32 终端的 `/api/v1/ingest`，不需要 Hub、不需要 MQTT、不需要装
 | 离线 | 正常退出补发 `state=offline`；异常退出靠 `valid_for_seconds` 过期 |
 | 日志 | `C:\ProgramData\SmartTerminal\logs\agent.log`（5 MB × 3 轮转，UTF-8） |
 
-帧内容与采集节奏和 `protocol/topics-v1.md` 保持一致，只是把 MQTT 发布换成了
-HTTP POST。`common/sender.py` 负责组外层信封、限流间隔、失败退避（1→2→4→8→16→30 s）、
+帧内容与采集节奏见 `protocol/http-ingest-v1.md`。`common/sender.py`
+负责组外层信封、限流间隔、失败退避（1→2→4→8→16→30 s）、
 429/403/401 处理与单槽保最新帧。
 
 ## 一条命令安装
@@ -72,15 +72,12 @@ TOKEN=0123456789abcdef0123456789abcdef
 应写进哪个文件。查找顺序（后者覆盖前者）：
 
 1. 脚本同目录 `agent.env`（开发调试）
-2. 旧路径 `%ProgramData%\taishan-hub\windows-agent.env`（兼容旧部署）
-3. `%ProgramData%\SmartTerminal\agent.env`（正式）
-4. 环境变量 `SMART_TERMINAL_BOARD` / `SMART_TERMINAL_ID` / `SMART_TERMINAL_TOKEN`
+2. `%ProgramData%\SmartTerminal\agent.env`（正式）
+3. 环境变量 `SMART_TERMINAL_BOARD` / `SMART_TERMINAL_ID` / `SMART_TERMINAL_TOKEN`
    （旧名 `PUSH_TARGET` / `WINDOWS_DEVICE_ID` / `DEVICE_TOKEN` 也认）
-5. 命令行 `--board` / `--id` / `--token`（优先级最高）
+4. 命令行 `--board` / `--id` / `--token`（优先级最高）
 
-`--config PATH` 可只读指定文件。`PUSH_MODE` 默认 `http`，只有老部署需要
-`mqtt` / `both` 时才写；`MOSQUITTO_HOST` / `WINDOWS_AGENT_USER` /
-`WINDOWS_AGENT_PASS` 现在都是可选项，纯 HTTP 部署不用配。
+`--config PATH` 可只读指定文件。运行配置只需要板子地址、设备 ID 和设备 token。
 
 ## 卸载
 
@@ -126,8 +123,8 @@ TOKEN=0123456789abcdef0123456789abcdef
 | `uninstall-windows.ps1` | 卸载 |
 | `push-agent-to-sd.ps1` | 推 exe 与脚本到 SD 卡，8.3 短名 |
 
-运行时**不需要 Python**：交付物是单文件 exe。源码运行才需要 Python 3.11；
-`paho-mqtt` 是可选的（只影响是否同时走 MQTT，纯 HTTP 不装也能跑）。
+运行时**不需要 Python**：交付物是单文件 exe。源码运行才需要 Python 3.11，
+且只使用标准库。
 
 ## 字段约定（哪些是 null）
 
@@ -153,8 +150,8 @@ TOKEN=0123456789abcdef0123456789abcdef
 ## 日志里怎么看
 
 ```
-启动：device=windows-a1b2c3 board=http://192.168.0.100 mode=http paho=no python=3.11.9
-HTTP 双发已启用：mode=http target=http://192.168.0.100 platform=windows boot_id=a1b2c3d4e5f6
+启动：device=windows-a1b2c3 board=http://192.168.0.100 python=3.11.9
+HTTP 发送已启用：target=http://192.168.0.100 platform=windows boot_id=a1b2c3d4e5f6
 HTTP 汇总：ok=120 fail=0 drop_local=3 drop_big=0 当前退避=1.0s     ← 每 60 s 一行
 HTTP 401：DEVICE_TOKEN 无效，保留最新帧，30 s 后重试
 HTTP 403：设备未登记或已禁用，保留最新帧，30 s 后重试

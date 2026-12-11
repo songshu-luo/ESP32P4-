@@ -1,8 +1,7 @@
-"""Agent 双发通道（批次 C）——同一帧同时走 MQTT 与 HTTP。
+"""Agent 纯 HTTP 发送队列。
 
-设计要点（与批次 C 任务书 D01–D16 对应）：
+设计要点：
 
-  - MQTT 只是一个回调：Sender 不导入 paho，也不持有 client；
   - HTTP 在独立守护线程里，send() 只写单槽，永不阻塞主循环；
   - 每路（metrics / status）各一个单槽，新帧覆盖旧帧并记 dropped_local；
   - boot_id 每次进程启动生成一次；seq 进程内单调递增，只在重启时归零；
@@ -50,7 +49,6 @@ SUMMARY_INTERVAL = 60.0
 # status 容易撞在同一秒，这里留 0.5 s 余量。
 MIN_POST_INTERVAL = 0.5
 
-VALID_MODES = ("mqtt", "http", "both")
 KINDS = ("metrics", "status")
 
 
@@ -64,16 +62,13 @@ def _jitter(delay: float) -> float:
 
 
 class Sender:
-    """把一帧信封分发给 MQTT 与 HTTP。
+    """把一帧信封放进 HTTP 单槽队列并异步发送。
 
-    cfg 需要提供：device_id、status_topic、metrics_topic（后两个可缺省，
-    缺省时按 device_id 拼），以及 push_mode / push_target / device_token /
-    platform 四个推送字段。
+    cfg 需要提供 device_id、push_target、device_token 与 platform。
     """
 
-    def __init__(self, cfg, mqtt_publish=None) -> None:
+    def __init__(self, cfg) -> None:
         self._cfg = cfg
-        self._mqtt = mqtt_publish
         self._device_id = str(getattr(cfg, "device_id", "") or "")
         self._platform = str(getattr(cfg, "platform", "unknown") or "unknown")
 
@@ -111,96 +106,65 @@ class Sender:
         self._host = ""
         self._port = 80
         self._token = ""
-
-        configured = str(getattr(cfg, "push_mode", "both") or "both").strip().lower()
-        if configured not in VALID_MODES:
-            LOG.error("PUSH_MODE=%r 非法（只接受 %s），按 both 处理",
-                      configured, "/".join(VALID_MODES))
-            configured = "both"
+        self._target = ""
 
         target = str(getattr(cfg, "push_target", "") or "").strip()
         token = str(getattr(cfg, "device_token", "") or "").strip()
-
-        self._mode = configured
-        if configured in ("http", "both"):
-            if not token:
-                # D05：新键没配就静默失败更糟；降级但不阻止 Agent 启动
-                LOG.error("未配置 DEVICE_TOKEN，降级为纯 MQTT")
-                self._mode = "mqtt"
-            elif not target:
-                LOG.error("未配置 PUSH_TARGET，降级为纯 MQTT")
-                self._mode = "mqtt"
-            elif not self._parse_target(target):
-                LOG.error("PUSH_TARGET=%r 非法（需要 http://host[:port]），降级为纯 MQTT",
-                          target)
-                self._mode = "mqtt"
-
-        # "both" 不包含子串 "mqtt"，必须按枚举判断
-        self._use_mqtt = self._mode in ("mqtt", "both")
-        self._use_http = self._mode in ("http", "both")
-
-        if self._use_http:
-            self._worker = threading.Thread(
-                target=self._worker_loop, name="sender-http", daemon=True
+        if not token:
+            raise ValueError("DEVICE_TOKEN 未配置")
+        if not target:
+            raise ValueError("BOARD_URL / PUSH_TARGET 未配置")
+        if not self._parse_target(target):
+            raise ValueError(
+                f"BOARD_URL / PUSH_TARGET 非法：{target!r}（需要 http://host[:port]）"
             )
-            self._worker.start()
-            LOG.info("HTTP 双发已启用：mode=%s target=%s platform=%s boot_id=%s",
-                     self._mode, target, self._platform, self._boot_id)
-        else:
-            LOG.info("HTTP 双发未启用：mode=%s（只走 MQTT）", self._mode)
+
+        self._target = target
+        self._use_http = True
+        self._worker = threading.Thread(
+            target=self._worker_loop, name="sender-http", daemon=True
+        )
+        self._worker.start()
+        LOG.info("HTTP 发送已启用：target=%s platform=%s boot_id=%s",
+                 target, self._platform, self._boot_id)
 
     # ---------- 对外接口 ----------
 
-    def send(self, kind: str, envelope: dict, retain: bool = False):
-        """主循环调用：MQTT 立即发，HTTP 只写槽，永不阻塞。
-
-        返回 MQTT 回调的返回值（供 offline 帧等待 publish 确认），没有 MQTT
-        或 MQTT 未连接时返回 None。
-        """
+    def send(self, kind: str, envelope: dict):
+        """主循环调用：只写 HTTP 单槽，永不阻塞。"""
         if kind not in KINDS:
             LOG.error("未知帧类型 %r，已忽略", kind)
-            return None
+            return
 
-        result = None
-        if self._use_mqtt and self._mqtt is not None:
+        # 组帧与入槽必须在同一把锁里，保证 seq 较小的帧不会后落槽覆盖新帧。
+        with self._send_lock:
             try:
-                result = self._mqtt(self._topic(kind), envelope, retain)
-            except Exception as exc:  # 回调异常不能把主循环带走
-                LOG.error("MQTT 发布回调异常：%s", exc)
+                body, seq = self._build_body(kind, envelope)
+            except Exception as exc:
+                LOG.error("HTTP 组帧失败（%s）：%s", kind, exc)
+                return
 
-        if self._use_http:
-            # 组帧与入槽必须在同一把锁里：on_connect 线程和主循环同时 send 时，
-            # 不能让 seq 小的帧后落槽，把新帧盖掉。
-            with self._send_lock:
-                try:
-                    body, seq = self._build_body(kind, envelope)
-                except Exception as exc:
-                    LOG.error("HTTP 组帧失败（%s）：%s", kind, exc)
-                    return result
-
-                if len(body) > MAX_BODY_BYTES:
-                    # D14：先量再发，省一次往返；日志能直接看出是哪一路超限
-                    with self._cond:
-                        self._drop_big += 1
-                    LOG.error("HTTP %s 帧 %d 字节 > %d，已丢弃",
-                              kind, len(body), MAX_BODY_BYTES)
-                    return result
-
+            if len(body) > MAX_BODY_BYTES:
+                # 先量再发，省一次往返；日志能直接看出是哪一路超限
                 with self._cond:
-                    old = self._slots[kind]
-                    # D09：只保最新帧。已经在发送途中的旧帧不算丢弃——它确实发出去了，
-                    # 只是响应还没回来；只有「还没发走就被覆盖」才是 drop_local。
-                    if old is not None and not old.get("in_flight"):
-                        self._drop_local += 1
-                    self._slot_ver += 1
-                    self._slots[kind] = {
-                        "ver": self._slot_ver,
-                        "seq": seq,
-                        "body": body,
-                        "in_flight": False,
-                    }
-                    self._cond.notify_all()
-        return result
+                    self._drop_big += 1
+                LOG.error("HTTP %s 帧 %d 字节 > %d，已丢弃",
+                          kind, len(body), MAX_BODY_BYTES)
+                return
+
+            with self._cond:
+                old = self._slots[kind]
+                # 只保最新帧。已经在发送途中的旧帧确实发出去了，不算本地覆盖。
+                if old is not None and not old.get("in_flight"):
+                    self._drop_local += 1
+                self._slot_ver += 1
+                self._slots[kind] = {
+                    "ver": self._slot_ver,
+                    "seq": seq,
+                    "body": body,
+                    "in_flight": False,
+                }
+                self._cond.notify_all()
 
     def wake(self) -> None:
         """打断 worker 的等待（退出信号用），不改变停止位。"""
@@ -224,7 +188,6 @@ class Sender:
     def stats(self) -> dict:
         with self._cond:
             return {
-                "mode": self._mode,
                 "boot_id": self._boot_id,
                 "seq": self._seq,
                 "ok": self._ok,
@@ -240,20 +203,13 @@ class Sender:
 
     # ---------- 组帧 ----------
 
-    def _topic(self, kind: str) -> str:
-        attr = f"{kind}_topic"
-        topic = getattr(self._cfg, attr, "")
-        if topic:
-            return str(topic)
-        return f"hub/v1/devices/{self._device_id}/{kind}"
-
     def _next_seq(self) -> int:
         with self._seq_lock:
             self._seq += 1
             return self._seq
 
     def _build_body(self, kind: str, envelope: dict) -> tuple[bytes, int]:
-        """HTTP 外层字段 + 完整 MQTT 信封（D06 / D07）。"""
+        """HTTP 外层字段 + 完整业务信封。"""
         seq = self._next_seq()
         outer = {
             "device_id": self._device_id,
@@ -543,12 +499,9 @@ class _SelfTestConfig:
 
     def __init__(self, device_id: str, target: str, token: str) -> None:
         self.device_id = device_id
-        self.push_mode = "http"
         self.push_target = target
         self.device_token = token
         self.platform = "windows"
-        self.status_topic = f"hub/v1/devices/{device_id}/status"
-        self.metrics_topic = f"hub/v1/devices/{device_id}/metrics"
 
 
 def _parse_args(argv: list[str]) -> dict[str, str]:
@@ -586,8 +539,8 @@ def _selftest(argv: list[str]) -> int:
         return 2
 
     cfg = _SelfTestConfig(args["device-id"], args["target"], args["token"])
-    sender = Sender(cfg, mqtt_publish=None)
-    if not sender._use_http:  # selftest 就是验 HTTP，降级了直接报错
+    sender = Sender(cfg)
+    if not sender._use_http:
         sys.stderr.write("HTTP 未启用：检查 --target / --token 是否合法\n")
         sender.close(timeout=0.1)
         return 2
@@ -640,5 +593,5 @@ if __name__ == "__main__":
     if "--selftest" in sys.argv[1:]:
         rest = [a for a in sys.argv[1:] if a != "--selftest"]
         sys.exit(_selftest(rest))
-    sys.stderr.write("本文件是 Agent 的 HTTP/MQTT 双发模块；自测请加 --selftest\n")
+    sys.stderr.write("本文件是 Agent 的 HTTP 发送模块；自测请加 --selftest\n")
     sys.exit(2)

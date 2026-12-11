@@ -135,29 +135,6 @@ int device_registry_slot(const char *id, int id_len)
     return slot;
 }
 
-int device_registry_slot_from_topic(const char *topic, int topic_len,
-                                    const char *suffix)
-{
-    static const char PREFIX[] = "hub/v1/devices/";
-    const int prefix_len = (int)sizeof(PREFIX) - 1;
-
-    if (topic == NULL || suffix == NULL || topic_len <= 0) {
-        return -1;
-    }
-    if (topic_len < prefix_len ||
-        memcmp(topic, PREFIX, (size_t)prefix_len) != 0) {
-        return -1;
-    }
-
-    const int suffix_len = (int)strlen(suffix);
-    const int id_len = topic_len - prefix_len - 1 - suffix_len;   /* -1 = 中间的 '/' */
-    if (id_len <= 0 || topic[prefix_len + id_len] != '/' ||
-        memcmp(topic + prefix_len + id_len + 1, suffix, (size_t)suffix_len) != 0) {
-        return -1;
-    }
-    return device_registry_slot(topic + prefix_len, id_len);
-}
-
 int device_registry_count(void)
 {
     if (s_lock == NULL || xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) != pdTRUE) {

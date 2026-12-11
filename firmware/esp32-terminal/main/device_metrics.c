@@ -2,7 +2,7 @@
  * 多设备指标解析（S2-e，原 S2-b 单设备版改造）
  *
  * 设计约束：
- *   - 解析在 MQTT 事件回调里做（esp-mqtt 的任务），绝不在 LVGL 线程里；
+ *   - 解析在 HTTP handler / ingest worker 里做，绝不在 LVGL 线程里；
  *   - UI 只调 device_metrics_get() 拿互斥保护快照；
  *   - 解析失败不破坏上一帧有效数据，只记日志；
  *   - ESP32 无 RTC，新鲜度用「到达时刻 + valid_for_seconds」衡量。
@@ -140,7 +140,7 @@ static int flatten_zones(const cJSON *root, device_metrics_t *dst)
 }
 
 /**
- * 把 services 这个 { "mosquitto": "active", ... } 对象摊平成数组。
+ * 把 services 这个 { "name": "active", ... } 对象摊平成数组。
  * 只保留字符串值；名字按配置里的单元名原样保留。
  */
 static int flatten_services(const cJSON *root, device_metrics_t *dst)

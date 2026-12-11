@@ -2,15 +2,12 @@
 
 每 2 s 发一帧 metrics、每 5 s 发一帧 status，POST 到板子的
 {board}/api/v1/ingest，头 Authorization: Bearer <device token>。
-帧格式与采集节奏沿用 protocol/topics-v1.md，HTTP 外层由 common/sender.py 组。
-
-paho-mqtt 是可选的：老部署若还配了 MQTT 就继续双发；没装 paho 时只走 HTTP，
-不影响启动。日志写到 %ProgramData%\\SmartTerminal\\logs\\agent.log（5 MB × 3）。
+帧格式与采集节奏见 protocol/http-ingest-v1.md，HTTP 外层由 common/sender.py 组。
+日志写到 %ProgramData%\\SmartTerminal\\logs\\agent.log（5 MB × 3）。
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import logging.handlers
 import os
@@ -24,11 +21,6 @@ from typing import Any, Optional
 
 import argparse
 from urllib.parse import urlsplit
-
-try:
-    import paho.mqtt.client as mqtt
-except ImportError:  # paho 是可选依赖：只走 HTTP 的机器不需要它
-    mqtt = None
 
 from config import PROGRAMDATA, AgentConfig, ConfigError, load_config
 
@@ -78,9 +70,6 @@ except Exception as _exc:  # 非 Windows / 采集模块缺失：先让 --help �
         read_uptime_seconds = sample_procnet = _metrics_unavailable
 
 LOG = logging.getLogger("windows-agent")
-
-# paho 1.x / 2.x 回调签名不同；没装 paho 时整条 MQTT 分支都不走。
-_PAHO_V2 = mqtt is not None and hasattr(mqtt, "CallbackAPIVersion")
 
 LOG_DIR = PROGRAMDATA / "SmartTerminal" / "logs"
 LOG_FILE = LOG_DIR / "agent.log"
@@ -192,73 +181,12 @@ class Agent:
         self._seq = 0
         self._seq_lock = threading.Lock()
         self._cache = MetricCache(cfg)
-
-        # MQTT 只在「装了 paho + 配置了 broker + push_mode 含 mqtt」时才起。
-        # 纯 HTTP 部署（默认）走不到这里，paho 不必安装。
-        self._client = None
-        self._use_mqtt = (
-            mqtt is not None
-            and cfg.push_mode in ("mqtt", "both")
-            and bool(cfg.broker_host)
-            and bool(cfg.username)
-        )
-        if self._use_mqtt:
-            self._client = self._build_client()
-        elif cfg.push_mode in ("mqtt", "both"):
-            LOG.warning("未安装 paho-mqtt 或未配置 MOSQUITTO_HOST，本次只走 HTTP")
-
-        # MQTT 侧只给回调，Sender 不持有 paho 对象，也不导入 paho（R2）
-        self._sender = Sender(
-            cfg, mqtt_publish=self._mqtt_publish if self._use_mqtt else None
-        )
-
-    # ---------- MQTT ----------
-
-    def _build_client(self):
-        cfg = self._cfg
-        # client_id 固定，避免每次重连在 broker 上留一堆 session
-        if _PAHO_V2:
-            client = mqtt.Client(
-                callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-                client_id=f"{cfg.device_id}-agent",
-                protocol=mqtt.MQTTv311,
-            )
-        else:
-            client = mqtt.Client(
-                client_id=f"{cfg.device_id}-agent",
-                protocol=mqtt.MQTTv311,
-            )
-        client.username_pw_set(cfg.username, cfg.password)
-
-        lwt = self._envelope(valid_for=cfg.status_valid_for, payload={
-            "state": "offline",
-            "agent_version": cfg.agent_version,
-            "hostname": _hostname(),
-            "ips": [],
-            "uptime_seconds": 0,
-            "clock_synced": False,
-        })
-        client.will_set(cfg.status_topic, json.dumps(lwt), qos=1, retain=True)
-
-        client.on_connect = self._on_connect
-        client.on_disconnect = self._on_disconnect
-        return client
-
-    def _on_connect(self, client, userdata, flags, reason_code, properties=None) -> None:
-        rc = getattr(reason_code, "value", reason_code)
-        if rc != 0:
-            LOG.error("broker 拒绝连接：rc=%s（检查用户名密码与 ACL）", rc)
-            return
-        LOG.info("已连接 %s:%s", self._cfg.broker_host, self._cfg.broker_port)
-        self._publish_status()
-
-    def _on_disconnect(self, client, userdata, *args) -> None:
-        LOG.warning("与 broker 断开，paho 会自动重连")
+        self._sender = Sender(cfg)
 
     # ---------- 消息构造 ----------
 
     def _envelope(self, *, valid_for: int, payload: dict[str, Any]) -> dict[str, Any]:
-        # paho 的网络线程（on_connect）与主循环都会调这里，seq 必须加锁
+        # 主循环与退出路径都可能组帧，seq 必须加锁。
         with self._seq_lock:
             self._seq += 1
             seq = self._seq
@@ -270,19 +198,6 @@ class Agent:
             "valid_for_seconds": valid_for,
             "payload": payload,
         }
-
-    def _mqtt_publish(self, topic: str, envelope: dict[str, Any], retain: bool):
-        """Sender 的 MQTT 回调；返回 paho 的 MQTTMessageInfo 供 offline 等确认。
-
-        断线时不 publish：paho 会把 QoS1 消息排队，broker 恢复后一次性灌回去，
-        既没有意义又挤占发送窗口。HTTP 通道不受影响。
-        """
-        if self._client is None or not self._client.is_connected():
-            return None
-        info = self._client.publish(topic, json.dumps(envelope), qos=1, retain=retain)
-        if info.rc != mqtt.MQTT_ERR_SUCCESS:
-            LOG.warning("发布失败 topic=%s rc=%s", topic, info.rc)
-        return info
 
     def _status_envelope(self, *, state: str = "online") -> dict[str, Any]:
         cfg = self._cfg
@@ -311,10 +226,10 @@ class Agent:
         )
 
     def _publish_status(self) -> None:
-        self._sender.send("status", self._status_envelope(), retain=True)
+        self._sender.send("status", self._status_envelope())
 
     def _publish_metrics(self) -> None:
-        self._sender.send("metrics", self._metrics_envelope(), retain=False)
+        self._sender.send("metrics", self._metrics_envelope())
 
     # ---------- 主循环 ----------
 
@@ -324,25 +239,13 @@ class Agent:
         self._cache.prime_cpu()
         self._cache.refresh(now)
 
-        if self._client is not None:
-            self._client.connect_async(cfg.broker_host, cfg.broker_port, keepalive=30)
-            self._client.loop_start()
-
         next_metrics = now
-        # 纯 HTTP：启动就发第一帧 status（板子要连续 2 帧才 online）。
-        # 有 MQTT 时首次 status 由 on_connect 发，主循环错开一个周期，避免启动
-        # 瞬间 metrics + status + on_connect status 挤成 3 个请求吃 429。
-        # Sender 自带 0.5 s 最小间隔，两帧不会撞在同一个 2 req/s 窗口里。
-        if self._client is None:
-            next_status = now
-        else:
-            next_status = now + cfg.status_interval
+        # 启动就发第一帧 status，Sender 自带 0.5 s 最小间隔。
+        next_status = now
         while self._running:
             now = time.monotonic()
             self._cache.refresh(now)
 
-            # 不再看 is_connected：MQTT 断开时 HTTP 仍要按 2 s / 5 s 继续发，
-            # 这是批次 C「任意一路断了另一路还在」的关键。MQTT 侧由回调自己跳过。
             if now >= next_metrics:
                 self._publish_metrics()
                 next_metrics = now + cfg.metrics_interval
@@ -352,12 +255,8 @@ class Agent:
             time.sleep(cfg.loop_tick)
 
         self._publish_offline()
-        # 先让 HTTP 线程把最后一帧（offline）发出去，再断开 MQTT；
-        # 最多等 2 s，网络卡住也不能拖住关停（D15）。
+        # 给 HTTP 线程最多 2 s 发完最后一帧，网络卡住也不能拖住关停。
         self._sender.close(timeout=2.0)
-        if self._client is not None:
-            self._client.loop_stop()
-            self._client.disconnect()
         return 0
 
     def stop(self, *_args) -> None:
@@ -367,23 +266,8 @@ class Agent:
         self._sender.wake()
 
     def _publish_offline(self) -> None:
-        """正常退出时显式发 offline：MQTT retained + HTTP 各一帧（D15）。
-
-        LWT 只在异常断开时由 Broker 代发；任务计划程序停止属于正常断开。
-        MQTT 已断时也不能跳过——HTTP 通道仍然可用，正是双发的价值。
-        """
-        info = self._sender.send(
-            "status", self._status_envelope(state="offline"), retain=True
-        )
-        if info is None:
-            return
-        try:
-            try:
-                info.wait_for_publish(timeout=3)
-            except TypeError:  # paho 1.6.x 不接受 timeout
-                info.wait_for_publish()
-        except (RuntimeError, ValueError):
-            LOG.warning("offline 消息未能确认送达，交给 LWT 与有效期兜底")
+        """正常退出时显式发一帧 offline，剩余状态由有效期兜底。"""
+        self._sender.send("status", self._status_envelope(state="offline"))
 
 
 def _hostname() -> str:
@@ -544,9 +428,8 @@ def main(argv: "list[str] | None" = None) -> int:
         return _selftest(cfg)
 
     LOG.info(
-        "启动：device=%s board=%s mode=%s paho=%s python=%s",
-        cfg.device_id, cfg.board_url, cfg.push_mode,
-        "yes" if mqtt is not None else "no",
+        "启动：device=%s board=%s python=%s",
+        cfg.device_id, cfg.board_url,
         ".".join(map(str, sys.version_info[:3])),
     )
     LOG.info("日志文件：%s", LOG_FILE)

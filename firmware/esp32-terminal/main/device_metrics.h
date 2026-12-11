@@ -1,7 +1,7 @@
 /*
  * 多设备指标（S2-b 单设备版 → S2-e 多设备）
  *
- * 只负责一件事：把 hub/v1/devices/{device_id}/metrics 的 JSON 解析成
+ * 只负责一件事：把 HTTP metrics JSON 解析成
  * 按「设备槽位」排布的只读快照。槽位由 device_registry 分配，
  * 指标和在线状态共用同一套下标，所以两边永远指向同一台设备。
  *
@@ -253,7 +253,7 @@ typedef struct {
 /**
  * @brief 初始化互斥锁与全部空快照
  *
- * 必须在 device_ingest_init() / MQTT 回调注册之前调用。
+ * 必须在 device_ingest_init() 之前调用。
  */
 esp_err_t device_metrics_init(void);
 
@@ -263,7 +263,7 @@ esp_err_t device_metrics_init(void);
  * 只解析、不写快照：调用方（device_ingest）可以先把 metrics 与 status 都解析成功，
  * 再统一 commit，避免半帧落盘。失败时不改动 dst 之外的任何状态。
  *
- * @param root  cJSON 根对象（完整的 MQTT 信封，不是 payload）
+ * @param root  cJSON 根对象（完整的 HTTP 信封，不是 payload）
  * @param dst   调用方清零后的目标结构；成功时 valid 置 true
  * @return 信封 / 必填字段不合格时返回 false
  */

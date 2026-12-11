@@ -1,1 +1,1 @@
-"""PC 侧 Agent 共用组件（批次 C：MQTT + HTTP 双发）。"""
+"""PC 侧 Agent 共用 HTTP 组件。"""

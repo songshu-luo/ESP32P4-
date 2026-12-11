@@ -1,21 +1,11 @@
 /*
  * 数据汇入层（批次 B）
  *
- * 两条链路 → 同一份快照：
- *   - MQTT：在 esp-mqtt 任务里直接解析 + commit（QoS0，不排队、不去重）；
- *   - HTTP：由 http_ingest.c 的 handler 读满 body 后调用 accept_http()，
- *     这里做 JSON 解析 / 必填校验 / seq 去重 / metrics+status 解析，成功后
- *     把整帧拷进 8 槽队列（PSRAM 优先），worker 任务负责 commit。
+ * HTTP 由 http_ingest.c 的 handler 读满 body 后调用 accept_http()，这里做
+ * JSON 解析 / 必填校验 / seq 去重 / metrics+status 解析，成功后把整帧拷
+ * 进 8 槽队列（PSRAM 优先），worker 任务负责 commit。
  *
- * 为什么 HTTP 要排队、MQTT 不排：
- *   - HTTP 的 body 缓冲是 handler 复用的（8 KiB，PSRAM），入队必须拷贝；
- *   - MQTT 的 data 指针只在回调期间有效，但回调本身已经在独立任务里，
- *     再拷 2 KB 进队列没有任何收益，直接在同一任务里 commit 更省内存。
- *
- * 双路「最后到达为准」（D06）：每台设备只有一份快照，后到的覆盖；
- * 额外记录 last_channel（http / mqtt / none）供 /api/v1/devices 展示。
- *
- * 去重只对 HTTP 帧生效（D05）：HTTP 信封带 boot_id + seq，MQTT 协议里没有 seq。
+ * last_channel 只允许 http / none。HTTP 信封带 boot_id + seq。
  * 去重规则：boot_id 相同且 seq <= 上次 -> dedup（不解析、不 commit、不改快照）；
  * boot_id 变化（非首次）-> source_reset = true，last_seq 归零后重新接受。
  *
@@ -67,7 +57,7 @@ typedef struct {
     int64_t         recv_us;
 } ingest_frame_t;
 
-/** 每槽位的链路元信息（HTTP 专有字段，MQTT 只更新 has_frame / channel / 计数） */
+/** 每槽位的 HTTP 链路元信息 */
 typedef struct {
     uint32_t seq;
     char     boot_id[INGEST_BOOT_ID_LEN];
@@ -133,7 +123,7 @@ static bool status_is_offline(const cJSON *status_env)
            strcmp(state->valuestring, "offline") == 0;
 }
 
-/** 更新元信息（加锁）；MQTT 与 HTTP 共用 */
+/** 更新元信息（加锁） */
 static void meta_note_frame(int slot, ingest_channel_t channel, int64_t frame_us)
 {
     if (s_meta_lock == NULL ||
@@ -146,87 +136,6 @@ static void meta_note_frame(int slot, ingest_channel_t channel, int64_t frame_us
     m->last_frame_us = frame_us;
     m->accepted_frames++;
     xSemaphoreGive(s_meta_lock);
-}
-
-/* ------------------------------------------------------------ MQTT */
-
-void device_ingest_on_mqtt(const char *topic, int topic_len,
-                           const char *data, int data_len)
-{
-    if (!s_ready || topic == NULL || data == NULL || data_len <= 0) {
-        return;
-    }
-
-    /* 主题过滤交给 registry：只有恰好四段的 hub/v1/devices/{id}/{metrics|status} 通过 */
-    const int m_slot = device_registry_slot_from_topic(topic, topic_len, "metrics");
-    const int s_slot = (m_slot >= 0) ? -1
-                                     : device_registry_slot_from_topic(topic, topic_len, "status");
-    const bool is_metrics = (m_slot >= 0);
-    const bool is_status = (s_slot >= 0);
-    if (!is_metrics && !is_status) {
-        return;
-    }
-    const int slot = is_metrics ? m_slot : s_slot;
-
-    if (!device_registry_is_enabled(slot)) {
-        ESP_LOGD(TAG, "slot %d disabled, mqtt frame dropped", slot);
-        return;
-    }
-
-    /* M1：pending 槽位还没确认，帧一律丢弃（与 HTTP 的 403 pending 同语义），
-     * 否则设备不点[允许]就能通过 MQTT 直接上线。 */
-    device_registry_entry_t entry;
-    device_registry_get(slot, &entry);
-    if (entry.reg_state == DEVICE_REG_STATE_PENDING) {
-        ESP_LOGD(TAG, "slot %d pending, mqtt frame dropped", slot);
-        return;
-    }
-
-    if (data_len > INGEST_MAX_BODY) {
-        ESP_LOGW(TAG, "mqtt payload %d > %d, dropped", data_len, INGEST_MAX_BODY);
-        return;
-    }
-
-    cJSON *root = cJSON_ParseWithLength(data, (size_t)data_len);
-    if (root == NULL) {
-        ESP_LOGW(TAG, "mqtt JSON parse failed (%d bytes), frame dropped", data_len);
-        return;
-    }
-
-    bool ok = false;
-    bool offline = false;
-
-    if (is_metrics) {
-        device_metrics_t next;
-        memset(&next, 0, sizeof(next));
-        ok = device_metrics_parse(root, &next);
-        if (ok) {
-            device_metrics_commit(slot, &next);
-        }
-    } else {
-        device_status_t next;
-        memset(&next, 0, sizeof(next));
-        ok = device_status_parse(root, &next);
-        if (ok) {
-            offline = (next.state == DEVICE_STATUS_OFFLINE);
-            device_status_commit(slot, &next);
-        }
-    }
-    cJSON_Delete(root);
-
-    if (!ok) {
-        return;
-    }
-
-    /* R2：显式 offline 帧与恢复计数互斥，同一帧只能调一个 */
-    if (offline) {
-        device_status_note_offline_signal(slot);
-    } else {
-        device_status_note_frame(slot);
-    }
-
-    /* MQTT 帧与 seq 无关：不碰 seq / boot_id / dedup 计数（D05） */
-    meta_note_frame(slot, INGEST_CHANNEL_MQTT, esp_timer_get_time());
 }
 
 /* ------------------------------------------------------------ worker */

@@ -37,13 +37,10 @@ typedef struct {
     lv_obj_t *lbl_dev_mem[UI_DEVICE_SLOTS];     /* 内存大字 */
     lv_obj_t *lbl_dev_detail[UI_DEVICE_SLOTS];  /* 等待 Hub 数据 / 数据已过期 / 未上报 */
 
-    /* ---------- 总览页：网络 / MQTT 卡 ---------- */
+    /* ---------- 总览页：网络 / 时钟卡 ---------- */
     lv_obj_t *lbl_net_state;
     lv_obj_t *lbl_net_ip;
     lv_obj_t *lbl_net_detail;
-    lv_obj_t *lbl_mqtt_state;
-    lv_obj_t *lbl_mqtt_msg;
-    lv_obj_t *lbl_mqtt_detail;
 
     /* ---------- 监控页：设备标题 ---------- */
     lv_obj_t *lbl_mon_device;      /* 当前设备名（中文名，未登记时为原始 id） */

@@ -1,17 +1,14 @@
 /*
  * 设备在线状态（S2-c 单设备版 → S2-e 多设备 → 批次 B 五态）
  *
- * 解析 hub/v1/devices/{device_id}/status，并实现协议 §3 的在线判定：
+ * 解析 HTTP status 信封，并实现协议 §3 的在线判定：
  *
- *   1. Hub 不可达（MQTT 断线）  → 未知        ← 这一条由 UI 结合 mqtt_link 判断
- *   2. 收到 LWT 的 state=offline → 离线
- *   3. state=online 且在有效期内 → 在线
- *   4. state=online 但已超时     → 未知（本模块置 expired，UI 可区分显示）
- *   5. 从没收到过                → 未知
+ *   1. 收到 state=offline        → 离线
+ *   2. state=online 且在有效期内 → 在线
+ *   3. state=online 但已超时     → 未知（本模块置 expired，UI 可区分显示）
+ *   4. 从没收到过                → 未知
  *
- * 为什么状态灯不能只看 status 主题：broker 一挂，最后一条 retained 的
- * "online" 还躺在那里，只看数据的话屏幕会一直绿着。所以「Hub 不可达」
- * 必须由订阅方覆盖成未知——这是协议里唯一一条关于「不要相信缓存」的硬性要求。
+ * 顶部在线灯同时要求以太网可用，避免网络断开后继续显示旧数据为绿色。
  *
  * 新鲜度同样用「到达时刻 + valid_for_seconds」，理由见 device_metrics.h。
  *
@@ -39,9 +36,6 @@
 #include "device_registry.h"
 
 static const char *TAG = "dev_status";
-
-/* 只认 hub/v1/devices/{device_id}/status；device_id 的解析交给 device_registry */
-#define TOPIC_SUFFIX        "status"
 
 /* status 帧很小，1 KB 足够；超了直接丢弃不解析 */
 #define MAX_PAYLOAD         (1024)
@@ -178,7 +172,7 @@ void device_status_commit(int slot, const device_status_t *next)
         xSemaphoreGive(s_lock);
     }
 
-    /* LWT 和每次状态变化都值得打一行；正常心跳只每 60 帧（约 5 分钟）打一次 */
+    /* 每次状态变化都值得打一行；正常心跳只每 60 帧（约 5 分钟）打一次 */
     if (stored.state != DEVICE_STATUS_ONLINE || stored.frame_count == 1 ||
         stored.frame_count % 60 == 0) {
         ESP_LOGI(TAG, "device %d frame #%u  state=%s  host=%s  ip=%s  clock_synced=%d",
@@ -220,7 +214,7 @@ void device_status_note_offline_signal(int slot)
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) != pdTRUE) {
         return;
     }
-    /* 显式 offline 帧同样算「最近到达」：否则 LWT 之后 age 还停在上一帧，
+    /* 显式 offline 帧同样算「最近到达」：否则主动下线后 age 还停在上一帧，
      * 采样线程会误判成 STALE 而不是按离线计数走。 */
     s_last_arrival_us[slot] = now_us;
     device_status_t *s = &s_snapshot[slot];
