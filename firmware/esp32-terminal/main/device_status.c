@@ -259,6 +259,8 @@ void device_status_get(int slot, device_status_t *out)
         return;
     }
     *out = s_snapshot[slot];
+    /* expired 是 get 时派生字段，不能继承快照里上一轮的值。 */
+    out->expired = false;
 
     int64_t age_us = 0;
     if (s_last_arrival_us[slot] > 0) {

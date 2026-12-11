@@ -146,10 +146,6 @@ static bool selfcheck_all_pass(bool config_ok, int samples,
 
 static bool confirm_valid_if_pending(void)
 {
-    if (s_rollback_timer != NULL) {
-        esp_timer_stop(s_rollback_timer);
-    }
-
     if (s_lock == NULL ||
         xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) {
         return false;
@@ -161,7 +157,12 @@ static bool confirm_valid_if_pending(void)
 
     const esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
     if (err == ESP_OK) {
+        /* Keep rollback protection armed until otadata is actually valid. */
         s_pending_verify = false;
+        s_status.pending_verify = false;
+        if (s_rollback_timer != NULL) {
+            esp_timer_stop(s_rollback_timer);
+        }
     }
     xSemaphoreGive(s_lock);
 

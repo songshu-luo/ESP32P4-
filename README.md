@@ -4,7 +4,7 @@ ESP32-P4 + 7 寸屏的独立设备状态终端。Windows、Linux 和云中转 Ag
 
 当前活动分支是 M3A 唯一 HTTP 固件基线：
 
-- 基础版本：`0.3.1`
+- 基础版本：`0.3.4`
 - 固件传输：仅 HTTP
 - OTA 分区：`ota_0` / `ota_1`，各 4 MB
 - 健康确认：`PENDING_VERIFY` 本地四项自检，120 秒失败回滚
@@ -55,11 +55,11 @@ bash tools/build_release.sh
 脚本从 `firmware/esp32-terminal/version.txt` 读取唯一基础版本，重建 `sdkconfig`，加载 ESP-IDF，完成编译并生成：
 
 ```text
-firmware/esp32-terminal/dist/SmartTerminal-0.3.1/
+firmware/esp32-terminal/dist/SmartTerminal-0.3.4/
   fw.bin
   release.json
 
-firmware/esp32-terminal/dist/SmartTerminal-0.3.1.zip
+firmware/esp32-terminal/dist/SmartTerminal-0.3.4.zip
 ```
 
 `release.json` 使用 schema 1，包含产品、硬件、基础版本、渠道、大小、SHA256、协议版本、构建时间、提交号和备注。同一基础版本不允许出现不同 SHA256；需要重新发布时递增 PATCH。
