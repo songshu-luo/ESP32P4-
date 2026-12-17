@@ -11,9 +11,11 @@
 在 APP 的接入向导里登记设备并屏上按「允许」，向导会直接给出这条命令；也可以照下面手写：
 
 ```bash
-curl -fsSL http://192.168.50.10/agent/install-linux.sh \
-  | sudo sh -s -- --id linux-3f2a91 --token <32位hex> --board http://192.168.50.10
+curl -fsSL http://192.168.5.5/agent/install-linux.sh \
+  | sudo sh -s -- --id linux-3f2a91 --token <32位hex> --board http://192.168.5.5
 ```
+
+示例用当前现场地址；其他环境以板子屏幕显示的实际 IP 为准。已有安装换网时先备份配置，只更新 `BOARD_URL` 并重启 `smart-terminal-agent.service`，不重新登记。
 
 脚本自己从板子 `GET /agent/linux-agent.tar.gz` 取 agent，做四件事：
 
@@ -55,7 +57,7 @@ sudo bash uninstall-linux.sh --purge   # 连 token 一起删
 |---|---|---|
 | `DEVICE_ID` | 是 | 板子分配的 id，形如 `linux-3f2a91` |
 | `DEVICE_TOKEN` | 是 | 屏确认后生效的 32 位 hex |
-| `BOARD_URL` | 是 | 例 `http://192.168.50.10` |
+| `BOARD_URL` | 是 | 例 `http://192.168.5.5`，使用实机地址 |
 | `METRICS_INTERVAL` | 否 | 默认 2 秒 |
 | `STATUS_INTERVAL` | 否 | 默认 5 秒 |
 | `LOG_LEVEL` | 否 | `DEBUG`/`INFO`/`WARNING` |

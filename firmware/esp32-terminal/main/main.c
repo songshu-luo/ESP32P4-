@@ -17,7 +17,6 @@
 #include "esp_flash.h"
 #include "esp_heap_caps.h"
 #include "esp_psram.h"
-#include "esp_sntp.h"
 
 #include "bsp/esp-bsp.h"
 
@@ -49,26 +48,19 @@ static const char *TAG = "app_main";
 
 /* 本机时区：CST-8 = 中国标准时间 UTC+8（POSIX TZ 的符号与直觉相反，负号表示东八区） */
 #define APP_TZ              "CST-8"
-/* 产品网络网关作为首选 NTP 服务器，不依赖公网域名解析。 */
-#define APP_NTP_SERVER      NET_CFG_NTP_SERVER
 
 /**
- * 启动 SNTP 对时（非阻塞）。
+ * 应用时区（不再启动 SNTP）。
  *
- * 只做三件事：设时区、设服务器、开轮询。esp_sntp_init() 起的是 lwip 里的
- * 后台任务，不会等待第一次同步完成，所以放在 UI 起来之后调用也不影响启动。
- * 屏幕上的时钟卡自己判断 time() 是否已过 2023-11，没对上就显示「对时中」。
+ * 校时改由 time_sync 模块用 windows-main 每帧的 timestamp_utc 完成：
+ * 上电收到第一帧自动对齐，屏幕“校时”按钮可手动再校。这里只负责把 TZ
+ * 设好，让 localtime_r 与屏幕时钟按东八区显示。
  */
-static void sntp_start(void)
+static void tz_apply(void)
 {
     setenv("TZ", APP_TZ, 1);
     tzset();
-
-    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
-    esp_sntp_setservername(0, APP_NTP_SERVER);
-    esp_sntp_init();
-
-    ESP_LOGI(TAG, "sntp polling started, server %s, tz %s", APP_NTP_SERVER, APP_TZ);
+    ESP_LOGI(TAG, "timezone %s; time source: windows-main (ingest timestamp)", APP_TZ);
 }
 
 static void log_board_info(void)
@@ -209,9 +201,8 @@ void app_main(void)
         ESP_LOGE(TAG, "http service start failed: %s", esp_err_to_name(ota_err));
     }
 
-    /* SNTP 依赖 lwip 网络栈（已在以太网启动前初始化），这里只是开一个后台轮询，
-     * 不等待同步完成，因此不会拖慢 UI 或 HTTP 服务启动。 */
-    sntp_start();
+    /* 应用时区；时间由 time_sync（windows-main 时间戳）负责，不再走 SNTP。 */
+    tz_apply();
 
     ESP_LOGI(TAG, "M3A HTTP-only firmware ready - backlight %d%%",
              APP_BACKLIGHT_PERCENT);

@@ -23,8 +23,10 @@ ESP32 终端的 `/api/v1/ingest`。交付形态是单个 exe，目标机不需�
 用**管理员** PowerShell 执行：
 
 ```powershell
-.\install-windows.ps1 -Board http://192.168.0.100 -Id windows-a1b2c3 -Token 0123456789abcdef0123456789abcdef
+.\install-windows.ps1 -Board http://192.168.5.5 -Id windows-a1b2c3 -Token 0123456789abcdef0123456789abcdef
 ```
+
+下文示例使用当前现场板子地址；其他环境用屏幕显示的 IP。已有安装换网时，先备份 `agent.env`，只更新 `BOARD_URL` 并重启 `SmartTerminalAgent`，不重新登记。
 
 脚本会：
 
@@ -63,7 +65,7 @@ C:\ProgramData\SmartTerminal\SmartTerminalAgent.exe `
 正式文件：`C:\ProgramData\SmartTerminal\agent.env`
 
 ```ini
-BOARD_URL=http://192.168.0.100
+BOARD_URL=http://192.168.5.5
 DEVICE_ID=windows-a1b2c3
 TOKEN=0123456789abcdef0123456789abcdef
 ```
@@ -107,7 +109,7 @@ TOKEN=0123456789abcdef0123456789abcdef
 并对每个文件名做 8.3 校验。到了目标机，进入卡上的 `agent` 目录执行：
 
 ```powershell
-.\inst.ps1 -Board http://192.168.0.100 -Id windows-a1b2c3 -Token <32hex>
+.\inst.ps1 -Board http://192.168.5.5 -Id windows-a1b2c3 -Token <32hex>
 ```
 
 ## 文件
@@ -150,8 +152,8 @@ TOKEN=0123456789abcdef0123456789abcdef
 ## 日志里怎么看
 
 ```
-启动：device=windows-a1b2c3 board=http://192.168.0.100 python=3.11.9
-HTTP 发送已启用：target=http://192.168.0.100 platform=windows boot_id=a1b2c3d4e5f6
+启动：device=windows-a1b2c3 board=http://192.168.5.5 python=3.11.9
+HTTP 发送已启用：target=http://192.168.5.5 platform=windows boot_id=a1b2c3d4e5f6
 HTTP 汇总：ok=120 fail=0 drop_local=3 drop_big=0 当前退避=1.0s     ← 每 60 s 一行
 HTTP 401：DEVICE_TOKEN 无效，保留最新帧，30 s 后重试
 HTTP 403：设备未登记或已禁用，保留最新帧，30 s 后重试

@@ -30,6 +30,7 @@
 #include "cJSON.h"
 
 #include "device_registry.h"
+#include "time_sync.h"
 
 static const char *TAG = "ingest";
 
@@ -287,6 +288,19 @@ int device_ingest_accept_http(const char *json, size_t len)
     const cJSON *status_env = cJSON_GetObjectItemCaseSensitive(root, "status");
     const bool has_metrics = cJSON_IsObject(metrics_env);
     const bool has_status = cJSON_IsObject(status_env);
+
+    /* 旁路：取 windows-main 信封里的 timestamp_utc 供屏幕校时用。
+     * 只记录"该帧时间 + 到达时刻"，不改动下方"到达时刻 + valid_for_seconds"
+     * 的在线/新鲜度判定。 */
+    {
+        const cJSON *env = has_metrics ? metrics_env : (has_status ? status_env : NULL);
+        if (env != NULL) {
+            const cJSON *ts = cJSON_GetObjectItemCaseSensitive(env, "timestamp_utc");
+            if (cJSON_IsString(ts) && ts->valuestring != NULL) {
+                time_sync_note(device_id, ts->valuestring, esp_timer_get_time());
+            }
+        }
+    }
 
     if (!has_metrics && !has_status) {
         /* 两个子对象都没有：空帧没有意义，按 bad_metrics 拒绝 */

@@ -18,10 +18,13 @@
 #include <stdio.h>
 #include <time.h>
 
+#include "esp_timer.h"
+
 #include "device_metrics.h"
 #include "device_registry.h"
 #include "device_status.h"
 #include "eth_link.h"
+#include "time_sync.h"
 
 #include "fonts/cjk_fonts.h"
 
@@ -379,16 +382,23 @@ static void net_poll_cb(lv_timer_t *timer)
 static lv_obj_t *s_lbl_clock_time;
 static lv_obj_t *s_lbl_clock_date;
 
+/* “校时”按钮的临时反馈：1 秒轮询会覆盖日期行，用 2 秒提示覆盖它。 */
+static char    s_clock_fb[16];
+static int64_t s_clock_fb_until_ms;
+
 static void clock_poll_cb(lv_timer_t *timer)
 {
     (void)timer;
 
+    const int64_t now_ms = esp_timer_get_time() / 1000;
+    const bool fb = (s_clock_fb[0] != '\0') && (now_ms < s_clock_fb_until_ms);
+
     const time_t now = time(NULL);
     if (now < CLOCK_VALID_EPOCH) {
-        /* SNTP 还没同步：显示占位符，绝不显示 1970 */
+        /* 尚无时间源：显示占位符，绝不显示 1970 */
         lv_label_set_text(s_lbl_clock_time, "--:--:--");
         lv_obj_set_style_text_color(s_lbl_clock_time, COLOR_STALE, 0);
-        lv_label_set_text(s_lbl_clock_date, "对时中");
+        lv_label_set_text(s_lbl_clock_date, fb ? s_clock_fb : "待对时");
         return;
     }
 
@@ -413,9 +423,27 @@ static void clock_poll_cb(lv_timer_t *timer)
              (unsigned)(tm_now.tm_year + 1900),
              (unsigned)(tm_now.tm_mon + 1),
              (unsigned)tm_now.tm_mday);
-    snprintf(line, sizeof(line), "%s 星期%s", date,
-             WEEKDAY[tm_now.tm_wday % 7]);
-    lv_label_set_text(s_lbl_clock_date, line);
+    if (fb) {
+        lv_label_set_text(s_lbl_clock_date, s_clock_fb);
+    } else {
+        snprintf(line, sizeof(line), "%s 星期%s", date,
+                 WEEKDAY[tm_now.tm_wday % 7]);
+        lv_label_set_text(s_lbl_clock_date, line);
+    }
+}
+
+/* “校时”按钮：用最近一次 windows-main 时间重设板子时钟。 */
+static void clock_sync_cb(lv_event_t *e)
+{
+    (void)e;
+    const int64_t now_ms = esp_timer_get_time() / 1000;
+    if (time_sync_apply()) {
+        snprintf(s_clock_fb, sizeof(s_clock_fb), "已对时");
+    } else {
+        snprintf(s_clock_fb, sizeof(s_clock_fb), "暂无时间");
+    }
+    s_clock_fb_until_ms = now_ms + 2000;
+    clock_poll_cb(NULL);
 }
 
 /* ---------------------------------------------------------------- 页面构建 */
@@ -456,8 +484,31 @@ void ui_page_overview_build(lv_obj_t *page)
     s_lbl_clock_time = ui_label(card_clock, &lv_font_cjk_28, COLOR_STALE, "--:--:--");
     lv_obj_set_pos(s_lbl_clock_time, 0, 24);
 
-    s_lbl_clock_date = ui_label(card_clock, &lv_font_cjk_16, COLOR_MUTED, "对时中");
+    s_lbl_clock_date = ui_label(card_clock, &lv_font_cjk_16, COLOR_MUTED, "待对时");
     lv_obj_align(s_lbl_clock_date, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+
+    /* 右下角“校时”：字库缺“校”字，用刷新图标（montserrat 符号字体）更稳 */
+    lv_obj_t *btn_sync = lv_button_create(card_clock);
+    lv_obj_remove_style_all(btn_sync);
+    lv_obj_set_size(btn_sync, 64, 40);
+    lv_obj_set_style_radius(btn_sync, 10, 0);
+    lv_obj_set_style_bg_color(btn_sync, COLOR_CARD, 0);
+    lv_obj_set_style_bg_opa(btn_sync, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(btn_sync, 1, 0);
+    lv_obj_set_style_border_color(btn_sync, COLOR_ACCENT, 0);
+    lv_obj_set_style_border_opa(btn_sync, LV_OPA_40, 0);
+    lv_obj_set_style_shadow_width(btn_sync, 0, 0);
+    lv_obj_set_style_pad_all(btn_sync, 0, 0);
+    lv_obj_align(btn_sync, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
+
+    lv_obj_t *btn_sync_icon = lv_label_create(btn_sync);
+    lv_label_set_text(btn_sync_icon, LV_SYMBOL_REFRESH);
+    lv_obj_set_style_text_font(btn_sync_icon, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(btn_sync_icon, COLOR_ACCENT, 0);
+    lv_obj_set_style_text_opa(btn_sync_icon, LV_OPA_90, 0);
+    lv_obj_center(btn_sync_icon);
+    lv_obj_set_clickable(btn_sync_icon, false);
+    lv_obj_add_event_cb(btn_sync, clock_sync_cb, LV_EVENT_CLICKED, NULL);
 
     /* ---- 定时器 ---- */
     lv_timer_create(devices_poll_cb, METRICS_POLL_PERIOD_MS, NULL);

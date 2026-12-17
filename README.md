@@ -4,7 +4,7 @@ ESP32-P4 + 7 寸屏的独立设备状态终端。Windows、Linux 和云中转 Ag
 
 当前活动分支是 M3A 唯一 HTTP 固件基线：
 
-- 基础版本：`0.3.5`
+- 基础版本：`0.3.7`
 - 固件传输：仅 HTTP
 - OTA 分区：`ota_0` / `ota_1`，各 4 MB
 - 健康确认：`PENDING_VERIFY` 本地四项自检，120 秒失败回滚
@@ -40,10 +40,11 @@ Smart terminal/
 | 板卡 | ESP32-P4-Function-EV-Board V1.5.2 |
 | Flash | 16 MB |
 | 屏幕 | 1024 x 600，EK79007 + GT911 |
-| 当前实机验收地址 | `192.168.0.100` |
-| 产品目标地址 | `192.168.50.10` |
+| 当前实机地址（2026-12-15） | `192.168.5.5`，网关 `192.168.5.1` |
+| 旧验收地址（2026-12-11） | `192.168.0.100` |
+| 出厂标准地址（2026-12-17 起） | `192.168.5.5`，网关 `192.168.5.1` |
 
-产品固定网段 `192.168.50.1/24` 需要路由器就绪后单独验收，当前不要把它当作已完成现场结论。
+新路由器上的 Windows、泰山派和云中转已恢复 HTTP 上报。2026-12-17 起出厂标准与现场统一为 `192.168.5.0/24`（路由器 `192.168.5.1`、板子 `192.168.5.5`），并已验收 DHCP 保留、重启、断 WAN；对时改用 Windows 校时（`0.3.7`），不再使用 NTP。其他环境用板子屏幕显示的实际地址。
 
 ## 构建与发布
 
@@ -55,11 +56,11 @@ bash tools/build_release.sh
 脚本从 `firmware/esp32-terminal/version.txt` 读取唯一基础版本，重建 `sdkconfig`，加载 ESP-IDF，完成编译并生成：
 
 ```text
-firmware/esp32-terminal/dist/SmartTerminal-0.3.5/
+firmware/esp32-terminal/dist/SmartTerminal-0.3.7/
   fw.bin
   release.json
 
-firmware/esp32-terminal/dist/SmartTerminal-0.3.5.zip
+firmware/esp32-terminal/dist/SmartTerminal-0.3.7.zip
 ```
 
 `release.json` 使用 schema 1，包含产品、硬件、基础版本、渠道、大小、SHA256、协议版本、构建时间、提交号和备注。同一基础版本不允许出现不同 SHA256；需要重新发布时递增 PATCH。
@@ -86,7 +87,7 @@ bash tools/pack_agent_assets.sh
 
 ```powershell
 .\install-windows.ps1 `
-  -Board http://192.168.0.100 `
+  -Board http://192.168.5.5 `
   -Id windows-a1b2c3 `
   -Token 0123456789abcdef0123456789abcdef
 ```
