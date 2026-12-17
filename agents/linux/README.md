@@ -1,10 +1,15 @@
-# Linux 被控端 Agent（M2a / M2b-B3）
+# Linux 被控端 Agent（HTTP-only，当前固件 0.3.12）
 
 把一台 Linux 机器的 CPU / 内存 / 磁盘 / 温度 / 网络，通过 **纯 HTTP** 上报给 Smart Terminal 板子。
 
 - **纯 HTTP**：只向板子的 `/api/v1/ingest` 上报，不依赖额外消息中间件。
 - **纯标准库**：只用 `python3` 自带模块，不装 pip 包，不用 psutil。
 - **复用发送层**：`agents/common/sender.py` 负责 `seq`、0.5 s 限流、401/403 退避、8 KB 上限，本目录不重复实现。
+
+`0.3.8` 起额外支持两件和设备型号强相关的采集：
+
+- 有线和无线各选一张实际连接的网卡。选择依据是默认出口、是否取得 IPv4、`operstate` 和载波状态，不再按名字排序取第一张。因此同一无线芯片给出空的 `wlan0` 和已连接的 `wlan1` 时，会选 `wlan1`。
+- 瑞芯微 Mali GPU 从 `devfreq` 和 GPU 温区读取型号、利用率、温度；显存通常不可得，显示 `--`。NPU 尚未接入，不把 NPU 数据冒充 GPU。
 
 ## 安装（一条命令，自包含下载）
 
@@ -89,7 +94,8 @@ env DEVICE_ID=linux-test DEVICE_TOKEN=dummy BOARD_URL=http://127.0.0.1 \
 `disk`、`disks`、`network`、`processes`、`process_count`、`gpu`、`services`、`uptime_seconds`。
 
 - 读不到就 `None`（屏幕显示 `--`），**不用 0 冒充**；
-- `disks` / `network.interfaces` 各最多 4 条，`processes` 只给计数（帧必须 < 8192 B）；
+- `disks` 最多 4 条；`network.interfaces` 最多两条，分别代表有线和无线，每条 `ip` 为该网卡自动获取的 IPv4；
+- `processes` 只给摘要/计数（帧必须 < 8192 B）；
 - `services` 本期为空对象，安全服务巡查留到后续批次。
 
 ## 自测

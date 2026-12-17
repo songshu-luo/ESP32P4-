@@ -8,7 +8,7 @@ curl -fsS http://<board-ip>/api/v1/devices \
   -H "Authorization: Bearer <admin-token>"
 ```
 
-`/api/status` 应返回产品、硬件、版本、运行槽、健康状态和 80 端口。若连接失败，先在屏幕网络卡确认链路和 IP，再检查网线、交换机、VLAN 与 DHCP。
+`/api/status` 应返回产品、硬件、版本、运行槽、健康状态和 80 端口。当前基线应看到 `0.3.12+20261217-9282c67`、`state=verified`、`running_slot=ota_1`、`next_update_slot=ota_0`。若连接失败，先在屏幕网络卡确认链路和 IP，再检查网线、交换机、VLAN 与 DHCP。
 
 ## 2. 确认单设备 token
 
@@ -86,10 +86,36 @@ env DEVICE_ID=linux-test DEVICE_TOKEN=dummy BOARD_URL=http://127.0.0.1 \
 - 检查 Agent 本机时间是否同步，status 里的 `clock_synced` 是否为真。
 - 检查 status 是否每 5 秒发送，`valid_for_seconds` 是否为 15。
 - 检查 metrics 是否每 2 秒发送，`valid_for_seconds` 是否为 8。
+- Linux 机器应分别检查“有线 / 无线”两行；IP 由 Agent 从对应网卡自动读取，不是写死。空的 `wlan0` 不应遮挡已连接的 `wlan1`。
+- GPU 利用率显示 `--` 时，先确认设备确实上报了 `gpu` 对象；Linux Mali GPU 已支持，NPU 不属于 `gpu` 字段。
 - 网络断开后旧数据应显示过期，不应继续显示为绿色在线。
 - 终端重启后设备快照需要等 Agent 下一帧到达，未缓存历史数据是正常行为。
 
-## 6. 下载与接入
+## 6. APP 中转 OTA
+
+所有 OTA 接口要求 `Authorization: Bearer <admin-token>`。上传请求还要求：
+
+```text
+X-Firmware-Version: <三段基础版本>
+X-Firmware-SHA256: <64 位十六进制 SHA256>
+Content-Length: <fw.bin 字节数>
+```
+
+常见返回：
+
+| HTTP / error | 含义 |
+|---|---|
+| `400 bad_firmware_headers` | 版本或 SHA256 请求头缺失/格式错误 |
+| `400 body_incomplete` | 上传中断，未收到完整文件 |
+| `409 upload_busy` / `upload_ready` | 已有 OTA 正在上传或等待应用 |
+| `413 image_too_large` | 镜像超过目标 OTA 分区容量 |
+| `422 sha256_mismatch` | 实际文件与声明 SHA256 不一致 |
+| `422 image_verify_failed` | ESP-IDF 镜像校验失败 |
+| `503 no_update_slot` | 当前没有可写的备用分区 |
+
+上传开始时背光会变为 `0%`。失败或取消后恢复用户当前亮度；应用成功后保持暗屏到重启，新固件启动时恢复 NVS 中上次保存的亮度。
+
+## 7. 下载与接入
 
 根页面、`/agent/*` 与 `/app/*` 用于软件下载。Agent 安装失败时先确认对应文件可访问：
 

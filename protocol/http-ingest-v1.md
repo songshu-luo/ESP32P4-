@@ -295,3 +295,18 @@ Agent 对 400/413 丢弃当前帧；对 401/403/429/5xx 保留最新帧并退避
 | `GET` | `/api/status` | 无 | 固件版本、运行槽、健康状态 |
 
 `/api/v1/devices` 中的 `last_channel` 只允许 `http` 或 `none`。
+
+## 9. OTA Upload API
+
+APP 本地固件库校验 `SmartTerminal-<version>.zip` 后，把原始 `fw.bin` 流式上传到板子非活动 OTA 分区。全部接口使用 admin token：
+
+| Method | Path | 说明 |
+|---|---|---|
+| `POST` | `/api/v1/ota/upload` | 上传原始镜像；请求头 `X-Firmware-Version`、`X-Firmware-SHA256`，大小由 `Content-Length` 给出 |
+| `GET` | `/api/v1/ota/status` | 返回当前版本、槽位、状态、已接收字节、百分比、实际 SHA256 和错误 |
+| `POST` | `/api/v1/ota/apply` | 仅允许应用已校验的 `ready` 镜像；切换启动分区并自动重启 |
+| `POST` | `/api/v1/ota/cancel` | 丢弃 `ready` 状态的上传并恢复 OTA 临时暗屏 |
+
+上传过程从第一笔 flash 写入前把物理背光锁定为 `0%`。失败、校验失败或取消时恢复用户当前亮度；成功调用 `apply` 后保持暗屏到重启。新固件启动时从 NVS 读取上次保存亮度并恢复，不固定使用 `80%`。
+
+上传失败不切槽。新镜像启动后仍由本地四项自检和 120 秒失败回滚保护；旧槽保留到新固件通过自检。

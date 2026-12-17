@@ -3,6 +3,8 @@
 把本机（Windows 11）的 CPU / 内存 / 磁盘 / 运行时长，直接 `POST` 到
 ESP32 终端的 `/api/v1/ingest`。交付形态是单个 exe，目标机不需要 Python。
 
+当前板子基线为 `0.3.12+20261217-9282c67`。Windows Agent 仍只负责设备状态与指标上报；固件升级由 APP 管理端通过独立的 admin 鉴权 OTA 接口完成，不经过常驻 Agent。
+
 | 项目 | 值 |
 | --- | --- |
 | 传输 | HTTP `POST {BOARD_URL}/api/v1/ingest` |

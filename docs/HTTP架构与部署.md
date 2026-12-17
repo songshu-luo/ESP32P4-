@@ -12,6 +12,7 @@ ESP32-P4 终端 HTTP 服务 :80
         +-- /api/v1/ingest        普通设备上报
         +-- /api/v1/cloud/ingest  云中转上报
         +-- /api/v1/devices       设备清单与管理
+        +-- /api/v1/ota/*         APP 中转 OTA
         +-- /api/status           版本、槽位、健康状态
         +-- /、/app/*、/agent/*   管理页与安装资产
         |
@@ -34,6 +35,8 @@ ESP32-P4 终端 HTTP 服务 :80
 
 板子上电后先建立以太网链路，再由 DHCP 获取地址。HTTP 服务在后台任务中等待 `ETH_DEF`，不阻塞屏幕启动。在线灯同时要求链路可用、IP 已取得，并参考各设备的新鲜度。
 
+被控 Linux 机器的有线、无线地址不是写死的。`0.3.8` 起 Agent 会按实际连接质量分别选择一张有线网卡和一张无线网卡，再通过 `ip -4` 自动读取每张卡的 IPv4。泰山派同时存在空的 `wlan0` 和已连接的 `wlan1` 时，会选 `wlan1`。屏幕网络卡分别显示“有线 / 无线”；未接入的接口显示“未接入”，无法读取的字段显示 `--`。
+
 ## 3. HTTP 服务
 
 | Method | Path | Auth | 用途 |
@@ -46,10 +49,14 @@ ESP32-P4 终端 HTTP 服务 :80
 | `POST` | `/api/v1/devices` | admin token | 注册设备 |
 | `PATCH` | `/api/v1/devices/{id}` | admin token | 启停或补录 MAC |
 | `DELETE` | `/api/v1/devices/{id}` | admin token | 删除设备 |
+| `POST` | `/api/v1/ota/upload` | admin token | 上传原始固件到非活动槽 |
+| `GET` | `/api/v1/ota/status` | admin token | 查询 OTA 状态和进度 |
+| `POST` | `/api/v1/ota/apply` | admin token | 切槽并重启 |
+| `POST` | `/api/v1/ota/cancel` | admin token | 取消待应用上传 |
 | `GET` | `/agent/*` | 无 | Agent 安装包与脚本 |
 | `GET` | `/app/*` | 无 | 管理端与版本文件 |
 
-旧的服务器拉取升级入口和网页升级控制区不在活动服务中。固件上传由后续 APP 本地固件库与板子上传接口承担；M3A 只固定 HTTP 固件基线和本地回滚运行时。
+旧的无鉴权服务器拉取升级入口和网页升级控制区不在活动服务中。当前 OTA 由 APP 本地固件库发起，所有 `/api/v1/ota/*` 接口都需要 admin token。上传阶段背光固定为 `0%`；失败或取消恢复用户当前亮度，成功后保持暗屏到重启。启动时系统读取 NVS 中上次保存的亮度并恢复。
 
 ## 4. 身份与权限
 
@@ -95,6 +102,8 @@ bash tools/pack_agent_assets.sh
 
 - 普通设备 status 每 5 秒一帧，有效期 15 秒。
 - metrics 每 2 秒一帧，有效期 8 秒。
+- Linux 网卡每个类型最多上报一张代表网卡，并携带该网卡自动获取的 `ip`。
+- GPU 缺失时显示 `--`；Mali GPU 已接入，NPU 尚未接入。
 - 网络断开时，总览在线灯不得继续显示旧数据为绿色。
 - 设备超过有效期后显示过期，不继续显示为在线。
 - 显式 offline 帧用于正常退出；异常退出由有效期衰减兜底。

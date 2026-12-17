@@ -4,13 +4,19 @@ ESP32-P4 + 7 寸屏的独立设备状态终端。Windows、Linux 和云中转 Ag
 
 当前活动分支是 M3A 唯一 HTTP 固件基线：
 
-- 基础版本：`0.3.7`
+- 基础版本：`0.3.12`
+- 当前实机：`0.3.12+20261217-9282c67`，`state=verified`、`running_slot=ota_1`、`pending_verify=false`
 - 固件传输：仅 HTTP
 - OTA 分区：`ota_0` / `ota_1`，各 4 MB
+- APP 中转 OTA：本地固件库校验后，通过 admin 鉴权 HTTP 接口上传到非活动分区
 - 健康确认：`PENDING_VERIFY` 本地四项自检，120 秒失败回滚
+- 升级显示：上传开始后背光锁定 `0%`；失败/取消恢复当前亮度，成功后保持暗屏到重启
+- 启动亮度：读取 NVS 中上次保存的用户亮度，不再固定恢复 `80%`
 - 管理页：`http://<board-ip>/`
 - 状态接口：`GET /api/status`
 - 数据接口：`POST /api/v1/ingest`
+
+`0.3.8` 起，Linux Agent 会分别选择实际在用的有线、无线网卡并自动读取各自 IPv4；不再按网卡名排序取第一张。泰山派同时有 `wlan0` / `wlan1` 时，连接路由器的 `wlan1` 会被选中。Mali GPU 从 sysfs/devfreq 读取利用率；NPU 尚未接入。
 
 ## 目录
 
@@ -56,11 +62,11 @@ bash tools/build_release.sh
 脚本从 `firmware/esp32-terminal/version.txt` 读取唯一基础版本，重建 `sdkconfig`，加载 ESP-IDF，完成编译并生成：
 
 ```text
-firmware/esp32-terminal/dist/SmartTerminal-0.3.7/
+firmware/esp32-terminal/dist/SmartTerminal-0.3.12/
   fw.bin
   release.json
 
-firmware/esp32-terminal/dist/SmartTerminal-0.3.7.zip
+firmware/esp32-terminal/dist/SmartTerminal-0.3.12.zip
 ```
 
 `release.json` 使用 schema 1，包含产品、硬件、基础版本、渠道、大小、SHA256、协议版本、构建时间、提交号和备注。同一基础版本不允许出现不同 SHA256；需要重新发布时递增 PATCH。
@@ -117,6 +123,10 @@ curl -fsSL http://<board-ip>/agent/install-linux.sh \
 | `POST` | `/api/v1/devices` | 注册设备 |
 | `PATCH` | `/api/v1/devices/{id}` | 启停或补录 MAC |
 | `DELETE` | `/api/v1/devices/{id}` | 删除设备 |
+| `POST` | `/api/v1/ota/upload` | APP 上传原始 `fw.bin`，admin 鉴权 |
+| `GET` | `/api/v1/ota/status` | 查询上传、校验、应用状态 |
+| `POST` | `/api/v1/ota/apply` | 切换启动分区并重启 |
+| `POST` | `/api/v1/ota/cancel` | 取消待应用上传 |
 | `GET` | `/agent/*` | Agent 安装资产 |
 | `GET` | `/app/*` | 管理端与版本文件 |
 
@@ -140,6 +150,8 @@ board/镜像/20261209-140100
 ```
 
 不要删除该目录。它是活动和代码验收失败时的 USB 恢复路径。
+
+当前已验证的应用层 OTA 由 Windows APP 发起：APP 先校验 ZIP、`release.json`、大小和 SHA256，再把 `fw.bin` 上传到备用分区。上传与校验失败不切槽；新固件启动自检失败时自动回滚。`v0.3.12-m3a-20261217` 目前只存在于本地，尚未 push。
 
 ## 安全边界
 
