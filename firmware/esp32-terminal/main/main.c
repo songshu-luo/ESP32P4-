@@ -43,9 +43,6 @@
 
 static const char *TAG = "app_main";
 
-/* 背光默认亮度（%）。调低便于长时间调试时观察，也便于判断亮度接口是否生效。 */
-#define APP_BACKLIGHT_PERCENT   (80)
-
 /* 本机时区：CST-8 = 中国标准时间 UTC+8（POSIX TZ 的符号与直觉相反，负号表示东八区） */
 #define APP_TZ              "CST-8"
 
@@ -104,9 +101,12 @@ void app_main(void)
     }
 
     /* 设置页与 status_poll_cb 都要读这些状态，必须在建界面之前初始化 */
+    int startup_brightness = APP_SETTINGS_DEFAULT_BRIGHTNESS;
     esp_err_t settings_err = app_settings_init();
     if (settings_err != ESP_OK) {
         ESP_LOGE(TAG, "app settings init failed: %s", esp_err_to_name(settings_err));
+    } else {
+        startup_brightness = app_settings_get_brightness();
     }
 
     ESP_LOGI(TAG, "building UI");
@@ -143,7 +143,7 @@ void app_main(void)
     ESP_LOGI(TAG, "touch input device: %s", indev ? "registered" : "MISSING");
 
     /* 先建界面再开背光：避免用户先看到一片未初始化的花屏 */
-    ESP_ERROR_CHECK(bsp_display_brightness_set(APP_BACKLIGHT_PERCENT));
+    ESP_ERROR_CHECK(bsp_display_brightness_set(startup_brightness));
 
     /* Initialize the rollback runtime before HTTP starts accepting requests. */
     esp_err_t ota_err = ota_runtime_init();
@@ -205,5 +205,5 @@ void app_main(void)
     tz_apply();
 
     ESP_LOGI(TAG, "M3A HTTP-only firmware ready - backlight %d%%",
-             APP_BACKLIGHT_PERCENT);
+             startup_brightness);
 }
