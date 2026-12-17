@@ -28,6 +28,9 @@
 /** 息屏时的背光（%）。不用 0：全黑会被当成死机，30% 配合休眠壁纸仍能看见提示 */
 #define APP_SETTINGS_DIM_BRIGHTNESS       PARAM_DIM_BRIGHTNESS
 
+/** 升级时的背光（%）。完全关掉背光，避免 OTA 写 flash 时屏幕闪烁 */
+#define APP_SETTINGS_OTA_BRIGHTNESS       (0)
+
 /* 休眠壁纸自动轮播间隔（毫秒）。0 = 关闭轮播，只显示进入息屏时那一张 */
 #define APP_SETTINGS_SLEEP_ROTATE_MS      PARAM_SLEEP_ROTATE_MS
 
@@ -54,6 +57,18 @@ uint32_t app_settings_get_dim_timeout(void);
 
 /** 当前是否处于息屏（低亮度）状态 */
 bool app_settings_is_dimmed(void);
+
+/**
+ * @brief 升级期间把背光临时降到最低并锁住（不修改用户亮度、不写 NVS）
+ *
+ * active=true 时背光固定为 APP_SETTINGS_OTA_BRIGHTNESS；期间亮度滑块、
+ * 息屏和唤醒都不会把屏幕抬亮。active=false 时恢复当前用户亮度
+ * （若正处于息屏，则恢复息屏亮度）。
+ */
+void app_settings_set_ota_dim(bool active);
+
+/** 当前是否处于升级临时暗屏 */
+bool app_settings_is_ota_dimmed(void);
 
 /**
  * @brief 立即从息屏状态唤醒（幂等；未息屏时什么都不做）

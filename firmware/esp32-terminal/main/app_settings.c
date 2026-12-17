@@ -53,6 +53,7 @@ static SemaphoreHandle_t s_lock;
 static int               s_brightness = APP_SETTINGS_DEFAULT_BRIGHTNESS;
 static uint32_t          s_dim_timeout_ms;
 static bool              s_dimmed;
+static bool              s_ota_dimmed;
 static bool              s_dirty;           /* 内存值比 NVS 新，等待落盘 */
 static int64_t           s_dirty_since_us;  /* 最近一次 setter 的 esp_timer 时刻 */
 static uint32_t          s_last_inactive;   /* 上一拍的 inactive 值 */
@@ -95,6 +96,16 @@ static int clamp_brightness(int percent)
         return BRIGHTNESS_MAX;
     }
     return percent;
+}
+
+/* 所有背光写入都经过这里。OTA 期间即使 UI 仍在刷新，也始终保持物理
+ * 背光为 0%，不会把固件写入造成的画面撕裂暴露到屏幕上。 */
+static void display_brightness_apply(int percent)
+{
+    if (s_ota_dimmed) {
+        percent = APP_SETTINGS_OTA_BRIGHTNESS;
+    }
+    (void)bsp_display_brightness_set(percent);
 }
 
 /* 从 NVS 读回来的值同样不可信：亮度可能被别处写成 200，超时可能是一个
@@ -178,6 +189,7 @@ esp_err_t app_settings_init(void)
     s_brightness      = bright;
     s_dim_timeout_ms  = dim_to;
     s_dimmed          = false;
+    s_ota_dimmed      = false;
     s_last_inactive   = 0;
     s_dirty           = needs_save;
     s_dirty_since_us  = needs_save ? esp_timer_get_time() : 0;
@@ -210,7 +222,7 @@ void app_settings_set_brightness(int percent)
 
     /* 立即生效：滑块拖动过程中每一帧都写一次 LEDC，开销很小，
      * 但手感比「松手才变亮」好得多。 */
-    bsp_display_brightness_set(value);
+    display_brightness_apply(value);
 }
 
 int app_settings_get_brightness(void)
@@ -249,7 +261,7 @@ void app_settings_set_dim_timeout(uint32_t ms)
     }
 
     if (wake) {
-        bsp_display_brightness_set(restore);
+        display_brightness_apply(restore);
         ui_screensaver_hide();
         wall_sd_prime();
     }
@@ -283,6 +295,44 @@ bool app_settings_is_dimmed(void)
     return dimmed;
 }
 
+void app_settings_set_ota_dim(bool active)
+{
+    bool dimmed = false;
+    int  restore = APP_SETTINGS_DEFAULT_BRIGHTNESS;
+
+    if (s_lock != NULL &&
+        xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        s_ota_dimmed = active;
+        dimmed = s_dimmed;
+        restore = s_brightness;
+        xSemaphoreGive(s_lock);
+    } else {
+        /* OTA 暗屏不能因为 UI 正忙而失效；bool / int 对齐写在 ESP32 上
+         * 不会撕裂，这里优先保证硬件立刻变暗。 */
+        s_ota_dimmed = active;
+        dimmed = s_dimmed;
+        restore = s_brightness;
+    }
+
+    const int target = dimmed ? APP_SETTINGS_DIM_BRIGHTNESS : restore;
+    display_brightness_apply(active ? APP_SETTINGS_OTA_BRIGHTNESS : target);
+    ESP_LOGI(TAG, "OTA dim %s", active ? "enabled" : "disabled");
+}
+
+bool app_settings_is_ota_dimmed(void)
+{
+    bool dimmed = false;
+
+    if (s_lock != NULL &&
+        xSemaphoreTake(s_lock, 0) == pdTRUE) {
+        dimmed = s_ota_dimmed;
+        xSemaphoreGive(s_lock);
+    } else {
+        dimmed = s_ota_dimmed;
+    }
+    return dimmed;
+}
+
 /* 防抖落盘。由 tick 每 500 ms 调一次：
  *   - 拖滑块时 setter 不断刷新 s_dirty_since_us，这里永远差不到 2 秒；
  *   - 松手后满 2 秒这一拍才真正写 NVS。
@@ -297,7 +347,8 @@ static void save_if_due(void)
     }
 
     const int64_t  now = esp_timer_get_time();
-    const bool     due = s_dirty && (now - s_dirty_since_us) >= SAVE_DEBOUNCE_US;
+    const bool     due = !s_ota_dimmed && s_dirty &&
+                         (now - s_dirty_since_us) >= SAVE_DEBOUNCE_US;
     const int      bright = s_brightness;
     const uint32_t dim_to = s_dim_timeout_ms;
     xSemaphoreGive(s_lock);
@@ -376,7 +427,7 @@ void app_settings_tick(void)
 
     /* 硬件操作放在锁外，缩短临界区；LEDC 写入本身不阻塞 */
     if (dim) {
-        bsp_display_brightness_set(APP_SETTINGS_DIM_BRIGHTNESS);
+        display_brightness_apply(APP_SETTINGS_DIM_BRIGHTNESS);
         ui_screensaver_show();
         /* 已在 LVGL 锁内（tick 由 UI 定时器调用），这里不再加锁；
          * 有就绪的 SD 图就换源，没有就继续用内置图。 */
@@ -385,7 +436,7 @@ void app_settings_tick(void)
             ui_screensaver_set_src(wall);
         }
     } else if (wake) {
-        bsp_display_brightness_set(restore);
+        display_brightness_apply(restore);
         ui_screensaver_hide();
         wall_sd_prime();
     }
@@ -441,7 +492,7 @@ void app_settings_wake_now(void)
 
     /* 先隐藏壁纸再抬背光：避免 30% 的图在亮起来的一瞬间闪一下 */
     ui_screensaver_hide();
-    bsp_display_brightness_set(restore);
+    display_brightness_apply(restore);
     wall_sd_prime();
 }
 
@@ -470,7 +521,7 @@ bool app_settings_sleep_now(void)
     }
 
     /* 锁外做硬件与 UI，与 tick 的 dim 分支完全一致 */
-    bsp_display_brightness_set(APP_SETTINGS_DIM_BRIGHTNESS);
+    display_brightness_apply(APP_SETTINGS_DIM_BRIGHTNESS);
     ui_screensaver_show();
     const lv_image_dsc_t *wall = wall_sd_take_ready();
     if (wall != NULL) {

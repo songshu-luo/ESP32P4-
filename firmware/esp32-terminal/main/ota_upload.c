@@ -29,6 +29,7 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 
+#include "app_settings.h"
 #include "device_auth.h"
 #include "ota_runtime.h"
 
@@ -306,9 +307,14 @@ static esp_err_t upload_handler(httpd_req_t *req)
 
     reset_upload(version, expected_sha, req->content_len, target->label);
 
+    /* 从第一笔 flash 写入前就关掉背光，并一直保持到重启。用户保存的
+     * 亮度不会被修改，失败/取消时再恢复。 */
+    app_settings_set_ota_dim(true);
+
     esp_ota_handle_t handle = 0;
     esp_err_t err = esp_ota_begin(target, req->content_len, &handle);
     if (err != ESP_OK) {
+        app_settings_set_ota_dim(false);
         set_status(OTA_UPLOAD_FAILED, esp_err_to_name(err));
         return send_error(req, "500 Internal Server Error", "ota_begin_failed");
     }
@@ -316,6 +322,7 @@ static esp_err_t upload_handler(httpd_req_t *req)
     uint8_t *chunk = (uint8_t *)malloc(OTA_UPLOAD_CHUNK_BYTES);
     if (chunk == NULL) {
         (void)esp_ota_abort(handle);
+        app_settings_set_ota_dim(false);
         set_status(OTA_UPLOAD_FAILED, "no memory");
         return send_error(req, "500 Internal Server Error", "no_memory");
     }
@@ -325,6 +332,7 @@ static esp_err_t upload_handler(httpd_req_t *req)
     if (mbedtls_sha256_starts(&sha, 0) != 0) {
         free(chunk);
         (void)esp_ota_abort(handle);
+        app_settings_set_ota_dim(false);
         set_status(OTA_UPLOAD_FAILED, "sha256 init failed");
         return send_error(req, "500 Internal Server Error", "hash_failed");
     }
@@ -369,6 +377,7 @@ static esp_err_t upload_handler(httpd_req_t *req)
     if (failure != ESP_OK || received != req->content_len) {
         mbedtls_sha256_free(&sha);
         (void)esp_ota_abort(handle);
+        app_settings_set_ota_dim(false);
         set_status(OTA_UPLOAD_FAILED, failure_code != NULL
             ? failure_code
             : "body_incomplete");
@@ -381,6 +390,7 @@ static esp_err_t upload_handler(httpd_req_t *req)
     if (mbedtls_sha256_finish(&sha, digest) != 0) {
         mbedtls_sha256_free(&sha);
         (void)esp_ota_abort(handle);
+        app_settings_set_ota_dim(false);
         set_status(OTA_UPLOAD_FAILED, "hash_failed");
         return send_error(req, "500 Internal Server Error", "hash_failed");
     }
@@ -388,6 +398,7 @@ static esp_err_t upload_handler(httpd_req_t *req)
     digest_to_hex(digest, actual_sha);
     if (memcmp(actual_sha, expected_sha, 64) != 0) {
         (void)esp_ota_abort(handle);
+        app_settings_set_ota_dim(false);
         set_status(OTA_UPLOAD_FAILED, "sha256_mismatch");
         return send_error(req, "422 Unprocessable Entity", "sha256_mismatch");
     }
@@ -395,6 +406,7 @@ static esp_err_t upload_handler(httpd_req_t *req)
     err = esp_ota_end(handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_ota_end failed: %s", esp_err_to_name(err));
+        app_settings_set_ota_dim(false);
         set_status(OTA_UPLOAD_FAILED, "image_verify_failed");
         return send_error(req, "422 Unprocessable Entity",
                           "image_verify_failed");
@@ -486,10 +498,15 @@ static esp_err_t apply_handler(httpd_req_t *req)
     s_status.error[0] = '\0';
     xSemaphoreGive(s_lock);
 
+    /* 上传已完整校验，保持暗屏等待 apply；apply/cancel 或任何失败路径
+     * 都会解除临时暗屏。 */
+    app_settings_set_ota_dim(true);
+
     const esp_partition_t *target = esp_partition_find_first(
         ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY,
         status.target_slot);
     if (target == NULL) {
+        app_settings_set_ota_dim(false);
         set_status(OTA_UPLOAD_FAILED, "target_partition_missing");
         return send_error(req, "500 Internal Server Error",
                           "target_partition_missing");
@@ -497,12 +514,14 @@ static esp_err_t apply_handler(httpd_req_t *req)
     const esp_err_t err = esp_ota_set_boot_partition(target);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "set boot partition failed: %s", esp_err_to_name(err));
+        app_settings_set_ota_dim(false);
         set_status(OTA_UPLOAD_FAILED, esp_err_to_name(err));
         return send_error(req, "500 Internal Server Error",
                           "set_boot_partition_failed");
     }
 
     if (xTaskCreate(reboot_task, "ota_reboot", 2048, NULL, 5, NULL) != pdPASS) {
+        app_settings_set_ota_dim(false);
         set_status(OTA_UPLOAD_FAILED, "reboot_task_failed");
         return send_error(req, "500 Internal Server Error",
                           "reboot_task_failed");
@@ -543,6 +562,7 @@ static esp_err_t cancel_handler(httpd_req_t *req)
     s_status.error[0] = '\0';
     xSemaphoreGive(s_lock);
 
+    app_settings_set_ota_dim(false);
     ESP_LOGI(TAG, "upload cancelled");
     cJSON *root = cJSON_CreateObject();
     if (root == NULL) {
