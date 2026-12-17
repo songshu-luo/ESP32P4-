@@ -21,11 +21,11 @@ idf_component_register(SRCS "main.c" "app_ui.c" "ui_page_overview.c" "ui_page_mo
                             "device_ingest.c" "time_sync.c" "device_auth.c" "http_ingest.c"
                             "device_store.c" "device_pending.c"
                             "api_logs.c" "log_file.c"
-                            "ota_runtime.c" "http_server.c" "agent_serve.c"
+                            "ota_runtime.c" "ota_upload.c" "http_server.c" "agent_serve.c"
                             "fonts/lv_font_cjk_16.c" "fonts/lv_font_cjk_20.c" "fonts/lv_font_cjk_28.c"
                        INCLUDE_DIRS "." "fonts"
                        REQUIRES esp32_p4_function_ev_board esp_lvgl_port esp_eth esp_netif esp_event json
-                                esp_http_server app_update esp_app_format
+                                esp_http_server app_update esp_app_format mbedtls
                                 esp_driver_jpeg fatfs
                                 nvs_flash esp_driver_usb_serial_jtag
                        PRIV_REQUIRES spi_flash esp_timer esp_psram esp_hw_support lwip

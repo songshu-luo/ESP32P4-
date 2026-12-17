@@ -158,7 +158,7 @@ release = {
     "protocol_version": 1,
     "built_at": built_at,
     "git_commit": commit,
-    "notes": "M3A HTTP-only firmware baseline",
+    "notes": "M3A HTTP-only firmware with local OTA upload",
 }
 with open(path, "w", encoding="utf-8", newline="\n") as handle:
     json.dump(release, handle, ensure_ascii=False, indent=2)

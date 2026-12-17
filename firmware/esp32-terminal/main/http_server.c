@@ -23,6 +23,7 @@
 #include "eth_link.h"
 #include "http_ingest.h"
 #include "ota_runtime.h"
+#include "ota_upload.h"
 
 static const char *TAG = "http_server";
 
@@ -130,7 +131,7 @@ static void http_server_task(void *arg)
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 20;
+    config.max_uri_handlers = 28;
     config.stack_size = 5120;
     config.uri_match_fn = httpd_uri_match_wildcard;
 
@@ -157,6 +158,7 @@ static void http_server_task(void *arg)
     if (httpd_register_uri_handler(s_server, &index_uri) != ESP_OK ||
         httpd_register_uri_handler(s_server, &status_uri) != ESP_OK ||
         http_api_register(s_server) != ESP_OK ||
+        ota_upload_register(s_server) != ESP_OK ||
         agent_serve_register(s_server) != ESP_OK) {
         ESP_LOGE(TAG, "URI registration failed; stopping server");
         stop_failed_server();
