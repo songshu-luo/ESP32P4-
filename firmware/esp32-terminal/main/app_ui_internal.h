@@ -86,6 +86,12 @@ typedef struct {
     lv_obj_t *lbl_zone_name[6];
     lv_obj_t *lbl_zone_val[6];
 
+    /* ---------- 监控页：右侧服务器信息卡（云设备；与进程/温区卡同坐标） ---------- */
+    lv_obj_t *card_srv;            /* 464x240 服务器信息卡 */
+    lv_obj_t *lbl_srv_title;
+    lv_obj_t *lbl_srv_key[6];      /* 位置 / 主机 / 系统 / CPU / 配置 / 运行 */
+    lv_obj_t *lbl_srv_val[6];
+
     /* ---------- 监控页：左下卡（网络 / 平均负载 / 运行时长，按能力切换） ---------- */
     lv_obj_t *card_net;            /* 304x140 网络卡 */
     /* 旧单行样式：IP + 单卡 ↓/↑（v1–v5 设备，或没有分网卡明细时） */

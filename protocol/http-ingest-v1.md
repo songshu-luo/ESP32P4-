@@ -187,6 +187,7 @@
         "type": "wired",
         "status": "up",
         "link_mbps": 1000,
+        "ip": "192.168.5.2",
         "rx_bytes_per_sec": 8500,
         "tx_bytes_per_sec": 12300
       }
@@ -196,6 +197,14 @@
   },
   "services": {
     "W32Time": "active"
+  },
+  "server_info": {
+    "location": "Hong Kong, HK",
+    "hostname": "cloud-srv-1",
+    "os": "Ubuntu 22.04 LTS",
+    "kernel": "5.15.0-185-generic",
+    "cpu_model": "Intel(R) Xeon(R) CPU E5-2673 v4 @ 2.30GHz",
+    "arch": "x86_64"
   },
   "uptime_seconds": 86123
 }
@@ -219,12 +228,14 @@
 | `temperature.zones` | 温区名到摄氏温度的映射，最多取 6 项 |
 | `disk` | 主分区摘要 |
 | `disks` | 固定分区列表，最多 4 项 |
-| `gpu` | 独立显卡可选字段；没有独显时可不出现 |
+| `gpu` | 显卡可选字段（含核显/SoC GPU）；没有 GPU 时可不出现 |
 | `processes` | 进程摘要，最多 3 项 |
 | `process_count` | 进程总数 |
-| `network.interfaces` | 物理网卡列表，最多 2 项 |
+| `network.interfaces` | 物理网卡列表，最多 2 项；每条含 `id`/`type`(wired\|wifi)/`status`/`link_mbps`/`ip` 与收发速率，`ip` 为该卡 IPv4（读不到为 null） |
 | `network.active_id` | 当前默认出口对应的 `interfaces[].id` |
 | `services` | 服务名到状态字符串的映射 |
+| `checks` | 任务/健康状态数组，最多 5 项，每项含 `id`/`label`/`state`(ok\|warn\|down)/`detail`。云设备用它上报服务健康摘要 |
+| `server_info` | 可选：云服务器基本身份信息（`location`/`hostname`/`os`/`kernel`/`cpu_model`/`arch`）。仅云设备上报，缺失时不显示。属于向后兼容的可选对象，旧接收端忽略即可，不单独 bump `schema_version` |
 
 节奏：metrics 每 2 秒发送一帧，`valid_for_seconds=8`。较慢的采集项在 Agent 内缓存，不要求每个子字段都每 2 秒重新采样。
 

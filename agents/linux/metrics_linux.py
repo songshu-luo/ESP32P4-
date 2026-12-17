@@ -248,8 +248,121 @@ def read_disks(max_count: int = MAX_DISKS) -> list[dict[str, object]]:
 _net_prev: dict[str, tuple[int, int, float]] = {}
 
 
+_VIRT_PREFIXES = ("veth", "docker", "br-", "virbr", "vmnet", "tun", "tap",
+                  "wg", "dummy", "tailscale", "zt", "can", "sit", "ip6tnl")
+
+
+def _iface_type(name: str) -> str | None:
+    """物理网卡类型：wifi / wired；回环或虚拟网卡返回 None。"""
+    if name == "lo" or name.startswith(_VIRT_PREFIXES):
+        return None
+    base = "/sys/class/net/" + name
+    if not os.path.isdir(base):
+        return None
+    is_wifi = os.path.isdir(base + "/wireless") or name.startswith(("wlan", "wl"))
+    has_dev = os.path.exists(base + "/device")
+    if not is_wifi and not has_dev:
+        return None
+    return "wifi" if is_wifi else "wired"
+
+
+def _iface_ip(name: str) -> str | None:
+    """该网卡 scope=global 的第一个 IPv4；读不到返回 None。"""
+    try:
+        out = subprocess.run(
+            ["ip", "-4", "-o", "addr", "show", "dev", name, "scope", "global"],
+            capture_output=True, text=True, timeout=1.0, check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in out.splitlines():
+        parts = line.split()
+        if "inet" in parts:
+            idx = parts.index("inet") + 1
+            if idx < len(parts):
+                return parts[idx].split("/", 1)[0]
+    return None
+
+
+def _iface_operstate(name: str) -> str:
+    try:
+        with open("/sys/class/net/" + name + "/operstate", "r", encoding="utf-8") as fp:
+            return fp.read().strip()
+    except OSError:
+        return "unknown"
+
+
+def _iface_link_mbps(name: str) -> float | None:
+    try:
+        with open("/sys/class/net/" + name + "/speed", "r", encoding="utf-8") as fp:
+            value = int(fp.read().strip())
+    except (OSError, ValueError):
+        return None
+    return float(value) if value > 0 else None
+
+
+def _iface_carrier(name: str) -> int | None:
+    """链路载波：1=插线/关联，0=断开；读不到返回 None。"""
+    try:
+        with open("/sys/class/net/" + name + "/carrier", "r", encoding="utf-8") as fp:
+            return int(fp.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _iface_score(name: str, active: str | None) -> int:
+    """连接质量打分：默认出口 > 有 IPv4 > operstate=up > carrier=1。
+    用来在同类型的多张网卡（如 wlan0 空、wlan1 已连接）中挑真正在用的那张。"""
+    score = 0
+    if active is not None and name == active:
+        score += 8
+    if _iface_ip(name):
+        score += 4
+    if _iface_operstate(name) == "up":
+        score += 2
+    if _iface_carrier(name) == 1:
+        score += 2
+    return score
+
+
+def _pick_best(names: list[str], active: str | None) -> str | None:
+    if not names:
+        return None
+    return sorted(names, key=lambda n: (-_iface_score(n, active), n))[0]
+
+
+def _physical_ifaces() -> list[tuple[str, str]]:
+    """按有线/无线各选一张“真正连着”的网卡，返回 (name, type)。
+
+    不能按名字排序取第一：同一无线芯片可能虚拟出多张接口，例如 wlan0 一直
+    空着、wlan1 才是连上路由器的那张；按名字会误选空的 wlan0。
+    """
+    wired: list[str] = []
+    wifi: list[str] = []
+    try:
+        names = sorted(os.listdir("/sys/class/net"))
+    except OSError:
+        names = []
+    for name in names:
+        kind = _iface_type(name)
+        if kind == "wired":
+            wired.append(name)
+        elif kind == "wifi":
+            wifi.append(name)
+
+    active, _ = _active_interface()
+    chosen: list[tuple[str, str]] = []
+    best_wired = _pick_best(wired, active)
+    if best_wired is not None:
+        chosen.append((best_wired, "wired"))
+    best_wifi = _pick_best(wifi, active)
+    if best_wifi is not None:
+        chosen.append((best_wifi, "wifi"))
+    return chosen
+
+
 def read_network() -> dict[str, object]:
-    """/proc/net/dev 差分算速率。首帧没有基线，速率给 None。"""
+    """物理网卡按有线/无线各一条上报，含各自 IPv4；/proc/net/dev 差分算速率。"""
     now = time.monotonic()
     cur: dict[str, tuple[int, int]] = {}
     try:
@@ -276,7 +389,10 @@ def read_network() -> dict[str, object]:
     interfaces: list[dict[str, object]] = []
     total_rx = total_tx = 0
     have_rate = False
-    for name, (rx, tx) in list(cur.items())[:MAX_INTERFACES]:
+    for name, kind in _physical_ifaces():
+        rx, tx = cur.get(name, (0, 0))
+        ip = _iface_ip(name)
+        state = _iface_operstate(name)
         prev = _net_prev.get(name)
         rx_rate = tx_rate = None
         if prev is not None:
@@ -288,7 +404,12 @@ def read_network() -> dict[str, object]:
                 total_tx += tx_rate
                 have_rate = True
         interfaces.append({
+            "id": name,
             "name": name,
+            "type": kind,
+            "status": "up" if (state in ("up", "unknown") or bool(ip)) else "down",
+            "link_mbps": _iface_link_mbps(name),
+            "ip": ip,
             "rx_bytes_per_sec": rx_rate,
             "tx_bytes_per_sec": tx_rate,
         })
@@ -323,7 +444,7 @@ def _active_interface() -> tuple[str | None, str | None]:
                     continue
                 if iface.startswith(("wlan", "wl")):
                     return iface, "wifi"
-                return iface, "ethernet"
+                return iface, "wired"
     except (OSError, ValueError, IndexError):
         pass
     return None, None
@@ -415,12 +536,76 @@ def clock_synced() -> bool | None:
     return None
 
 
+def _first_number(text: str) -> float | None:
+    """取文本里第一个数字，兼容 '12@800000000Hz'、'12%'、'12'。"""
+    import re
+    match = re.search(r"-?\d+(?:\.\d+)?", text or "")
+    return float(match.group()) if match else None
+
+
+def _gpu_usage_percent() -> float | None:
+    """瑞芯微(Mali) GPU 负载：devfreq load 优先，其次 utilisation/utilization。"""
+    for pattern in ("/sys/class/devfreq/*gpu*/load",
+                    "/sys/class/devfreq/*gpu*/utilisation",
+                    "/sys/class/devfreq/*gpu*/utilization"):
+        for path in sorted(glob.glob(pattern)):
+            try:
+                with open(path, "r", encoding="utf-8") as fp:
+                    value = _first_number(fp.read())
+            except OSError:
+                continue
+            if value is not None and 0.0 <= value <= 100.0:
+                return round(value, 1)
+    return None
+
+
+def _gpu_name() -> str | None:
+    for path in sorted(glob.glob("/sys/class/devfreq/*gpu*/device/of_node/compatible")):
+        try:
+            with open(path, "rb") as fp:
+                raw = fp.read()
+        except OSError:
+            continue
+        for part in raw.split(b"\x00"):
+            text = part.decode("ascii", "ignore").strip()
+            low = text.lower()
+            if "mali" in low or "gpu" in low:
+                for gen in ("g610", "g57", "g52", "g31", "g78"):
+                    if gen in low:
+                        return "Mali-" + gen.upper()
+                return text
+    if glob.glob("/sys/class/devfreq/*gpu*"):
+        return "Mali GPU"
+    return None
+
+
+def _gpu_temp_celsius() -> float | None:
+    for type_path in sorted(glob.glob("/sys/class/thermal/thermal_zone*/type")):
+        try:
+            with open(type_path, "r", encoding="utf-8") as fp:
+                zone_type = fp.read().strip().lower()
+        except OSError:
+            continue
+        if "gpu" not in zone_type:
+            continue
+        temp_path = type_path.rsplit("/", 1)[0] + "/temp"
+        try:
+            with open(temp_path, "r", encoding="utf-8") as fp:
+                raw = int(fp.read().strip())
+        except (OSError, ValueError):
+            continue
+        celsius = raw / 1000.0 if abs(raw) > 1000 else float(raw)
+        if -50.0 < celsius < 200.0:
+            return round(celsius, 1)
+    return None
+
+
 def read_gpu() -> dict[str, object]:
-    """Linux 通用机器没有稳定 GPU 接口，按协议给 null（NVIDIA 机器可后续扩展）。"""
+    """瑞芯微(Mali) GPU：利用率读 devfreq load，温度读 gpu-thermal；显存一般拿不到。"""
     return {
-        "name": None,
-        "usage_percent": None,
-        "temperature_celsius": None,
+        "name": _gpu_name(),
+        "usage_percent": _gpu_usage_percent(),
+        "temp_celsius": _gpu_temp_celsius(),
         "memory_used_bytes": None,
         "memory_total_bytes": None,
     }

@@ -80,7 +80,8 @@ static lv_obj_t *s_chk_det[DEVICE_METRICS_MAX_CHECKS];
  * 重新生成字模后屏幕上这 5 行会是空心方块（tofu）。
  * 内容 = Agent 可能下发的全部汉字（labels 5 个 + details 7 种），重复无害。 */
 static const char k_check_glyph_hint[] __attribute__((unused)) =
-    "闲鱼助手网络代理通信摄像头在线运行中不健康未检测到监听连接";
+    "闲鱼助手网络代理通信摄像头在线运行中不健康未检测到监听连接"
+    "监控服务内存磁盘负载未知";
 
 /* 字模收集提示 —— 不要删！
  *
@@ -89,6 +90,13 @@ static const char k_check_glyph_hint[] __attribute__((unused)) =
  * 字模后这几行会是空心方块（tofu）。build_network_card 里用 (void) 引用它，
  * 保证 -Wunused 在 -Werror 下不会报错。 */
 static const char k_net_glyph_hint[] = "有线无线未接入当前其他";
+
+/* 字模收集提示 —— 不要删！
+ *
+ * 云服务器信息卡的标签是运行时拼接出来的（build_server_card 里的 keys[]），
+ * 这些字不是完整的字符串字面量；少了这一行，重新生成字模后会是空心方块。 */
+static const char k_srv_glyph_hint[] __attribute__((unused)) =
+    "服务器信息位置主机系统运行配置核内存磁盘";
 
 /* ---------------------------------------------------------------- 工具函数 */
 
@@ -535,6 +543,41 @@ static void build_zone_card(lv_obj_t *page)
     }
 }
 
+/* ---------------------------------------------------------------- 服务器信息卡（云设备） */
+
+#define SRV_ROWS (6)
+
+/** 云服务器信息卡：与进程/温区卡同坐标，三选一显示。
+ *  只放「这台机器是谁、在哪、什么配置」这类基本参数，实时指标仍在别的卡上。 */
+static void build_server_card(lv_obj_t *page)
+{
+    (void)k_srv_glyph_hint;
+
+    s_ctx.card_srv = ui_card(page, 464, 240);
+    lv_obj_set_pos(s_ctx.card_srv, 528, 68);
+    lv_obj_add_flag(s_ctx.card_srv, LV_OBJ_FLAG_HIDDEN);
+
+    s_ctx.lbl_srv_title = ui_label(s_ctx.card_srv, &lv_font_cjk_16, COLOR_MUTED,
+                                   "服务器信息");
+    lv_obj_set_pos(s_ctx.lbl_srv_title, 0, 0);
+
+    static const char *const keys[SRV_ROWS] = {
+        "位置", "主机", "系统", "CPU", "配置", "运行"
+    };
+    for (int i = 0; i < SRV_ROWS; i++) {
+        const int32_t y = 30 + i * 29;
+        s_ctx.lbl_srv_key[i] = ui_label(s_ctx.card_srv, &lv_font_cjk_16,
+                                        COLOR_STALE, keys[i]);
+        lv_obj_set_pos(s_ctx.lbl_srv_key[i], 0, y);
+
+        s_ctx.lbl_srv_val[i] = ui_label(s_ctx.card_srv, &lv_font_cjk_16,
+                                        COLOR_TEXT, "");
+        lv_obj_set_pos(s_ctx.lbl_srv_val[i], 64, y);
+        lv_obj_set_width(s_ctx.lbl_srv_val[i], 432 - 64);
+        lv_label_set_long_mode(s_ctx.lbl_srv_val[i], LV_LABEL_LONG_DOT);
+    }
+}
+
 /* ---------------------------------------------------------------- 网络卡 */
 
 /* 网络卡 304x140，内边距 16 → 内容区 272x108。
@@ -581,6 +624,8 @@ static void build_network_card(lv_obj_t *page)
     for (int i = 0; i < 2; i++) {
         s_ctx.lbl_net_if[i] = ui_label(s_ctx.card_net, &lv_font_cjk_16, COLOR_MUTED, "");
         lv_obj_set_pos(s_ctx.lbl_net_if[i], 0, row_y[i]);
+        lv_obj_set_width(s_ctx.lbl_net_if[i], 272 - NET_RATE_W - 6);
+        lv_label_set_long_mode(s_ctx.lbl_net_if[i], LV_LABEL_LONG_DOT);
 
         s_ctx.lbl_net_rate[i] = right_label(s_ctx.card_net, &lv_font_cjk_16,
                                             COLOR_MUTED, "",
@@ -909,9 +954,89 @@ static void apply_cpu_gpu(const device_metrics_t *m, bool fresh)
                                 has_gpu_mem ? COLOR_MUTED : COLOR_STALE, 0);
 }
 
-/** 右侧卡：优先进程（Windows v3），没有就回落温区（Linux） */
-static void apply_right_card(const device_metrics_t *m, bool fresh)
+/** 服务器信息卡取值：空串统一显示 "--"，不把缺失说成 0 或空白。 */
+static void srv_row_set(int i, const char *text)
 {
+    lv_label_set_text(s_ctx.lbl_srv_val[i], (text && text[0]) ? text : "--");
+}
+
+/** 云设备右侧卡：把空着的「进程」卡换成「服务器信息」卡。
+ *  这些都是慢变的基本参数，帧过期时也保留最后一次已知值，便于离线排查。 */
+static void apply_server_card(const device_metrics_t *m)
+{
+    const bool have = m->valid && m->has_server_info;
+    char buf[96];
+
+    srv_row_set(0, have ? m->srv_location : "");
+    srv_row_set(1, have ? m->srv_hostname : "");
+
+    if (have && m->srv_os[0]) {
+        if (m->srv_arch[0]) {
+            snprintf(buf, sizeof(buf), "%s (%s)", m->srv_os, m->srv_arch);
+        } else {
+            snprintf(buf, sizeof(buf), "%s", m->srv_os);
+        }
+        srv_row_set(2, buf);
+    } else {
+        srv_row_set(2, "");
+    }
+
+    srv_row_set(3, have ? m->srv_cpu_model : "");
+
+    if (have) {
+        char mem[24] = "--";
+        char disk[24] = "--";
+        if (m->mem_total_bytes > 0) {
+            snprintf(mem, sizeof(mem), "%.1f GB",
+                     m->mem_total_bytes / (1024.0 * 1024.0 * 1024.0));
+        }
+        if (m->disk_total_bytes > 0) {
+            const double gb = m->disk_total_bytes / (1024.0 * 1024.0 * 1024.0);
+            if (gb >= 1024.0) {
+                snprintf(disk, sizeof(disk), "%.1f TB", gb / 1024.0);
+            } else {
+                snprintf(disk, sizeof(disk), "%.0f GB", gb);
+            }
+        }
+        if (m->cpu_cores > 0) {
+            snprintf(buf, sizeof(buf), "%d 核 | %s 内存 | %s 磁盘",
+                     m->cpu_cores, mem, disk);
+        } else {
+            snprintf(buf, sizeof(buf), "%s 内存 | %s 磁盘", mem, disk);
+        }
+        srv_row_set(4, buf);
+    } else {
+        srv_row_set(4, "");
+    }
+
+    if (have && m->has_uptime) {
+        format_uptime(buf, sizeof(buf), m->uptime_seconds);
+        srv_row_set(5, buf);
+    } else {
+        srv_row_set(5, "");
+    }
+
+    /* 帧过期时整体压暗，提示这些是最后一次已知值 */
+    const lv_color_t color = (m->valid && !m->expired) ? COLOR_TEXT : COLOR_STALE;
+    for (int i = 0; i < SRV_ROWS; i++) {
+        lv_obj_set_style_text_color(s_ctx.lbl_srv_val[i], color, 0);
+    }
+}
+
+/** 右侧卡：云设备显示服务器信息；其它设备优先进程（Windows v3），
+ *  没有进程就回落温区（Linux）。 */
+static void apply_right_card(const device_registry_entry_t *entry,
+                             const device_metrics_t *m, bool fresh)
+{
+    if (entry->type == DEVICE_REG_TYPE_CLOUD) {
+        lv_obj_add_flag(s_ctx.card_proc, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_ctx.card_zone, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_ctx.card_srv, LV_OBJ_FLAG_HIDDEN);
+        apply_server_card(m);
+        return;
+    }
+    lv_obj_add_flag(s_ctx.card_srv, LV_OBJ_FLAG_HIDDEN);
+
     const bool has_proc = fresh && m->processes_len > 0;
     const bool has_zone = fresh && m->zones_len > 0;
 
@@ -1043,9 +1168,11 @@ static void apply_netif_rows(const device_metrics_t *m)
 
         const char *name = row == 0 ? "有线" : "无线";
 
-        /* 名称：up 且报得出协商速率时带上速率（「有线 1000M」），否则只写名字 */
+        /* 左列：优先显示该网卡 IP（有线/无线各一个），无 IP 再退回协商速率/名称 */
         if (!n->up) {
             lv_label_set_text_fmt(s_ctx.lbl_net_if[row], "%s 未接入", name);
+        } else if (n->ip[0] != '\0') {
+            lv_label_set_text_fmt(s_ctx.lbl_net_if[row], "%s %s", name, n->ip);
         } else if (n->has_link && n->link_mbps > 0.0) {
             lv_label_set_text_fmt(s_ctx.lbl_net_if[row], "%s %.0fM", name, n->link_mbps);
         } else {
@@ -1290,7 +1417,7 @@ static void monitor_poll_cb(lv_timer_t *timer)
         device_status_t  s = {0};
         apply_header(&entry, &m, &s, false);
         apply_cpu_gpu(&m, false);
-        apply_right_card(&m, false);
+        apply_right_card(&entry, &m, false);
         apply_left_bottom(&m, false, &s);
         apply_bottom(&m, false);
         return;
@@ -1307,7 +1434,7 @@ static void monitor_poll_cb(lv_timer_t *timer)
 
     apply_header(&entry, &m, &st, fresh);
     apply_cpu_gpu(&m, fresh);
-    apply_right_card(&m, fresh);
+    apply_right_card(&entry, &m, fresh);
     apply_left_bottom(&m, fresh, &st);
     apply_bottom(&m, fresh);
 }
@@ -1332,6 +1459,7 @@ void ui_page_monitor_build(lv_obj_t *page)
     build_network_card(page);
     build_process_card(page);
     build_zone_card(page);
+    build_server_card(page);
     build_memory_card(page);
     build_disk_card(page);
 

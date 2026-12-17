@@ -56,6 +56,17 @@
 #define DEVICE_METRICS_MAX_NETIFS       (2)
 #define DEVICE_METRICS_NETIF_ID_LEN     (24)
 #define DEVICE_METRICS_NETIF_TYPE_LEN   (8)
+#define DEVICE_METRICS_NETIF_IP_LEN     (24)
+
+/* v7（可选，向后兼容）：云服务器基本身份信息，普通设备没有这个对象。
+ * payload.server_info 提供位置 / 主机名 / 系统 / 内核 / CPU 型号 / 架构；
+ * 缺失字段留空串，UI 显示 "--"。这些字段几乎不变，进程启动时采集一次即可。 */
+#define DEVICE_METRICS_SRV_LOCATION_LEN (40)
+#define DEVICE_METRICS_SRV_HOST_LEN     (48)
+#define DEVICE_METRICS_SRV_OS_LEN       (48)
+#define DEVICE_METRICS_SRV_KERNEL_LEN   (48)
+#define DEVICE_METRICS_SRV_CPU_LEN      (64)
+#define DEVICE_METRICS_SRV_ARCH_LEN     (16)
 
 /** 一条进程：name 是 Get-Process 的 ProcessName（不含 .exe） */
 typedef struct {
@@ -107,6 +118,7 @@ typedef struct {
 typedef struct {
     char   id[DEVICE_METRICS_NETIF_ID_LEN];
     char   type[DEVICE_METRICS_NETIF_TYPE_LEN];
+    char   ip[DEVICE_METRICS_NETIF_IP_LEN];  /*!< 该网卡 IPv4；空串 = 未上报 */
     bool   up;                  /*!< status == "up" */
     bool   has_link;
     double link_mbps;           /*!< 协商速率；断开的网卡 Agent 给 0，null 时 has_link=false */
@@ -227,6 +239,16 @@ typedef struct {
     device_metrics_container_t containers[DEVICE_METRICS_MAX_CONTAINERS];
     bool     has_container_count;
     int      container_count;
+
+    /* 服务器基本信息（v7；payload.server_info，可选）。仅云设备上屏使用；
+     * 普通设备没有这个对象时 has_server_info=false，各字段留空。 */
+    bool     has_server_info;
+    char     srv_location[DEVICE_METRICS_SRV_LOCATION_LEN];
+    char     srv_hostname[DEVICE_METRICS_SRV_HOST_LEN];
+    char     srv_os[DEVICE_METRICS_SRV_OS_LEN];
+    char     srv_kernel[DEVICE_METRICS_SRV_KERNEL_LEN];
+    char     srv_cpu_model[DEVICE_METRICS_SRV_CPU_LEN];
+    char     srv_arch[DEVICE_METRICS_SRV_ARCH_LEN];
 
     /* 任务状态（v5）
      *

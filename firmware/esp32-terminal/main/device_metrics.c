@@ -251,6 +251,7 @@ static int flatten_netifs(const cJSON *network, device_metrics_t *dst)
             !get_string(it, "type", row->type, sizeof(row->type))) {
             continue;   /* 没有 id/type 的项没法定位或选图标，整条丢弃 */
         }
+        get_string(it, "ip", row->ip, sizeof(row->ip));  /* 可选：该网卡 IPv4 文本 */
         const cJSON *status = cJSON_GetObjectItemCaseSensitive(it, "status");
         row->up = cJSON_IsString(status) && status->valuestring != NULL &&
                   strcmp(status->valuestring, "up") == 0;
@@ -285,7 +286,9 @@ bool device_metrics_parse(const cJSON *root, device_metrics_t *dst)
     }
     /* v2 加了 payload.gpu，v3 加了 processes/network/disks，v4 加了 containers，
      * v5 加了 checks（任务状态），v6 加了 network.interfaces / active_id / active_type；
-     * 旧字段含义一直没动，所以 1~6 都收；再高就不认识了，直接丢。 */
+     * 旧字段含义一直没动，所以 1~6 都收；再高就不认识了，直接丢。
+     * server_info 是向后兼容的可选对象：老接收端忽略它，新接收端在任意版本里遇到就读，
+     * 因此不为它 bump schema_version。 */
     const int schema = (int)ver->valuedouble;
     if (schema < 1 || schema > 6) {
         ESP_LOGW(TAG, "unsupported schema_version %d, frame dropped", schema);
@@ -502,6 +505,18 @@ bool device_metrics_parse(const cJSON *root, device_metrics_t *dst)
     dst->has_uptime = get_number(payload, "uptime_seconds", &v);
     if (dst->has_uptime) {
         dst->uptime_seconds = (uint32_t)v;
+    }
+
+    /* ---- 服务器基本信息（可选，仅云设备上报） ---- */
+    const cJSON *srv = cJSON_GetObjectItemCaseSensitive(payload, "server_info");
+    if (cJSON_IsObject(srv)) {
+        dst->has_server_info = true;
+        get_string(srv, "location", dst->srv_location, sizeof(dst->srv_location));
+        get_string(srv, "hostname", dst->srv_hostname, sizeof(dst->srv_hostname));
+        get_string(srv, "os", dst->srv_os, sizeof(dst->srv_os));
+        get_string(srv, "kernel", dst->srv_kernel, sizeof(dst->srv_kernel));
+        get_string(srv, "cpu_model", dst->srv_cpu_model, sizeof(dst->srv_cpu_model));
+        get_string(srv, "arch", dst->srv_arch, sizeof(dst->srv_arch));
     }
 
     /* 解析成功即标记有效：调用方在 parse 阶段就能拿到和旧实现一致的语义 */
