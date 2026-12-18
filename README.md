@@ -5,7 +5,7 @@ ESP32-P4 + 7 寸屏的独立设备状态终端。Windows、Linux 和云中转 Ag
 当前活动分支是 M3A 唯一 HTTP 固件基线：
 
 - 基础版本：`0.3.12`
-- 当前实机：`0.3.12+20261217-9282c67`，`state=verified`、`running_slot=ota_1`、`pending_verify=false`
+- 当前实机：`0.3.12+20261217-9282c67`，`state=idle`（启动自检已通过）、`running_slot=ota_1`、`pending_verify=false`
 - 固件传输：仅 HTTP
 - OTA 分区：`ota_0` / `ota_1`，各 4 MB
 - APP 中转 OTA：本地固件库校验后，通过 admin 鉴权 HTTP 接口上传到非活动分区
@@ -151,7 +151,7 @@ board/镜像/20261209-140100
 
 不要删除该目录。它是活动和代码验收失败时的 USB 恢复路径。
 
-当前已验证的应用层 OTA 由 Windows APP 发起：APP 先校验 ZIP、`release.json`、大小和 SHA256，再把 `fw.bin` 上传到备用分区。上传与校验失败不切槽；新固件启动自检失败时自动回滚。`v0.3.12-m3a-20261217` 目前只存在于本地，尚未 push。
+当前已验证的应用层 OTA 由 Windows APP 发起：APP 先校验 ZIP、`release.json`、大小和 SHA256，再把 `fw.bin` 上传到备用分区。上传与校验失败不切槽；新固件启动自检失败时自动回滚。`v0.3.12-m3a-20261217` 标签与分支已推送，与远端同步。
 
 ## 安全边界
 

@@ -8,7 +8,7 @@ curl -fsS http://<board-ip>/api/v1/devices \
   -H "Authorization: Bearer <admin-token>"
 ```
 
-`/api/status` 应返回产品、硬件、版本、运行槽、健康状态和 80 端口。当前基线应看到 `0.3.12+20261217-9282c67`、`state=verified`、`running_slot=ota_1`、`next_update_slot=ota_0`。若连接失败，先在屏幕网络卡确认链路和 IP，再检查网线、交换机、VLAN 与 DHCP。
+`/api/status` 应返回产品、硬件、版本、运行槽、健康状态和 80 端口。当前基线应看到 `0.3.12+20261217-9282c67`、`state=idle`（启动自检已通过）、`running_slot=ota_1`、`next_update_slot=ota_0`。若连接失败，先在屏幕网络卡确认链路和 IP，再检查网线、交换机、VLAN 与 DHCP。
 
 ## 2. 确认单设备 token
 
